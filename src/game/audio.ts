@@ -1,22 +1,15 @@
 // Fully synthesised audio: motors, wheels, wind, radio, rover song.
+// Rover rhyme audio and synced lyric timestamps (seconds into the track).
+const RHYME_SRC = "/assets/aistudio/vidssave.com__ORIGINAL__Mars_rover_last_words__trend__128KBPS_cc58ef6a.mp3";
 export const RHYME = [
   "My battery is getting low,",
   "it'll soon be my time to go.",
   "The screen is cracked and I can't see,",
-  "but I just hope you are listening to me.",
-  "To my little rhyme that I made for you,",
-  "somebody out there, that cannot hear my note.",
+  "but I just hope you are listening",
+  "to my little rhyme that I made for you,",
+  "somebody out there, that cannot hear my tune.",
 ];
-
-// one melody phrase per line (MIDI notes)
-const MELODY = [
-  [76, 74, 72, 74, 76, 76, 76],
-  [74, 74, 74, 72, 76, 79, 79],
-  [76, 74, 72, 74, 76, 76, 76, 76],
-  [74, 74, 76, 74, 72, 74, 76, 74, 72],
-  [69, 72, 76, 74, 72, 74, 76, 79, 76],
-  [77, 76, 74, 72, 74, 72, 69, 71, 72],
-];
+const RHYME_CUES = [11.5, 14.6, 17.5, 20.2, 23.5, 29.2];
 const hz = (m: number) => 440 * Math.pow(2, (m - 69) / 12);
 
 export class Audio3 {
@@ -36,7 +29,11 @@ export class Audio3 {
   musicOn = true;
   private padTimer = 0;
   private chord = 0;
-  private songTimers: number[] = [];
+  private song: HTMLAudioElement | null = null;
+  private songTimer: number | null = null;
+  private songCb: ((i: number) => void) | null = null;
+  private lastLine = -2;
+  private singing = false;
 
   init() {
     if (this.ctx) {
@@ -103,6 +100,7 @@ export class Audio3 {
   setMuted(m: boolean) {
     this.muted = m;
     if (this.ctx) this.master.gain.setTargetAtTime(m ? 0 : 0.8, this.ctx.currentTime, 0.05);
+    if (this.song) this.song.muted = m;
     if (m) window.speechSynthesis?.cancel();
   }
 
@@ -177,34 +175,73 @@ export class Audio3 {
     s.speak(u);
   }
 
+  isSinging() {
+    return this.singing;
+  }
+
   stopSong() {
-    this.songTimers.forEach(clearTimeout);
-    this.songTimers = [];
+    if (this.songTimer !== null) {
+      clearInterval(this.songTimer);
+      this.songTimer = null;
+    }
+    if (this.song) {
+      this.song.onended = null;
+      this.song.onerror = null;
+      this.song.ontimeupdate = null;
+      this.song.pause();
+      this.song.currentTime = 0;
+    }
+    this.singing = false;
+    this.songCb = null;
+    this.lastLine = -2;
+    if (this.ctx) this.music.gain.setTargetAtTime(0.5, this.ctx.currentTime, 0.2);
     window.speechSynthesis?.cancel();
   }
 
-  /** The rover sings its rhyme, line by line */
+  /** Plays the rover's recorded rhyme track and drives synced lyric cues. */
   sing(onLine: (i: number) => void) {
     this.stopSong();
     this.init();
-    let at = 300;
-    RHYME.forEach((line, i) => {
-      const notes = MELODY[i];
-      this.songTimers.push(
-        window.setTimeout(() => {
-          onLine(i);
-          this.say(line, 1.5, 0.82);
-          notes.forEach((n, k) => {
-            const last = k === notes.length - 1;
-            const dur = last ? 1.5 : 0.42;
-            this.tone(hz(n), dur, 0.11, "triangle", k * 0.38, 0.04, undefined, 0.008);
-            this.tone(hz(n + 12), dur * 0.7, 0.018, "square", k * 0.38, 0.02);
-            if (k % 4 === 0) this.tone(hz(n - 24), 1.8, 0.09, "sine", k * 0.38, 0.1);
-          });
-        }, at),
-      );
-      at += notes.length * 380 + 1100;
-    });
-    this.songTimers.push(window.setTimeout(() => onLine(-1), at + 1500));
+    if (!this.song) {
+      this.song = new Audio(RHYME_SRC);
+      this.song.preload = "auto";
+    }
+    const audio = this.song;
+    audio.muted = this.muted;
+    audio.volume = 0.9;
+    audio.currentTime = 0;
+    this.singing = true;
+    this.songCb = onLine;
+    this.lastLine = -1;
+    onLine(-1);
+    if (this.ctx) this.music.gain.setTargetAtTime(0, this.ctx.currentTime, 0.2);
+
+    const finish = () => {
+      const cb = this.songCb;
+      this.stopSong();
+      cb?.(-1);
+    };
+
+    const sync = () => {
+      if (!this.singing || !this.songCb) return;
+      const t = audio.currentTime;
+      let idx = -1;
+      for (let i = RHYME_CUES.length - 1; i >= 0; i--) {
+        if (t >= RHYME_CUES[i]) {
+          idx = i;
+          break;
+        }
+      }
+      if (idx !== this.lastLine) {
+        this.lastLine = idx;
+        this.songCb(idx);
+      }
+    };
+
+    audio.ontimeupdate = sync;
+    audio.onended = finish;
+    audio.onerror = finish;
+    this.songTimer = window.setInterval(sync, 100);
+    audio.play().catch(finish);
   }
 }

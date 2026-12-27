@@ -495,7 +495,7 @@ export class Game {
 
   playRhyme() {
     this.audio.init();
-    this.lyric = 0;
+    this.lyric = -1;
     this.audio.sing((i) => {
       this.lyric = i;
       this.emit();
@@ -1053,7 +1053,7 @@ export class Game {
         this.radio = { ...n, id: ++this.radioId };
         this.radioT = 2.5 + n.text.length * 0.062;
         this.audio.beep(n.from === "Spark" ? "chirp" : "radio");
-        if (this.lyric < 0 && n.from !== "Spark") this.audio.say(n.text, n.from.includes("Reyes") || n.from.includes("Novak") ? 0.85 : 1.2, 1.05);
+        if (!this.audio.isSinging() && n.from !== "Spark") this.audio.say(n.text, n.from.includes("Reyes") || n.from.includes("Novak") ? 0.85 : 1.2, 1.05);
       } else this.radio = null;
     }
 
