@@ -1,5 +1,5 @@
 import * as THREE from "three";
-import { HALF, SITES, heightAt, iceAmount, canyonDist } from "./world";
+import { HALF, SITES, VENTS, ARCHES, RAMPS, heightAt, iceAmount, canyonDist, calderaAmount } from "./world";
 import { rng, hash2, fbm, vnoise, smooth } from "./noise";
 
 /* ---------- tileable detail textures ---------- */
@@ -153,6 +153,8 @@ function buildChunk(cx: number, cz: number, seg: number) {
       c.lerp(cRock, smooth(0.05, 0.22, 1 - v.y));
       c.multiplyScalar(0.92 + vnoise(x / 6, z / 6) * 0.16);
       if (canyonDist(x, z) < 45) c.lerp(cDark, 0.35);
+      const cal = calderaAmount(x, z);
+      if (cal > 0) c.lerp(cBasalt, cal * 0.65);
       const ice = iceAmount(x, z);
       if (ice > 0) c.lerp(cIce, ice);
       col.set([c.r, c.g, c.b], k * 3);
@@ -199,6 +201,7 @@ function buildChunk(cx: number, cz: number, seg: number) {
   g.setAttribute("color", new THREE.BufferAttribute(col, 3));
   g.setIndex(idx);
   g.computeBoundingSphere();
+  if (g.boundingSphere) g.boundingSphere.radius *= 1.15;
   return g;
 }
 
@@ -206,7 +209,9 @@ export class Terrain {
   group = new THREE.Group();
   private chunks: { mesh: THREE.Mesh; lod: number; cx: number; cz: number }[] = [];
   private queue: { i: number; lod: number; d: number }[] = [];
-  private nearSeg = 128;
+  private nearSeg = 64;
+  private mobile = false;
+  private tick = 0;
 
   constructor() {
     const mat = terrainMaterial();
@@ -215,20 +220,27 @@ export class Terrain {
         const mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
         mesh.receiveShadow = true;
         mesh.visible = false;
+        mesh.frustumCulled = true;
         this.group.add(mesh);
         this.chunks.push({ mesh, lod: 0, cx, cz });
       }
   }
 
+  setMobile(mobile: boolean) {
+    this.mobile = mobile;
+    this.nearSeg = mobile ? 32 : 64;
+  }
+
   setQuality(high: boolean) {
-    this.nearSeg = high ? 128 : 80;
+    this.nearSeg = this.mobile ? (high ? 48 : 32) : high ? 64 : 44;
   }
 
   private want(c: { cx: number; cz: number }, x: number, z: number) {
     const x0 = -HALF + c.cx * CHUNK;
     const z0 = -HALF + c.cz * CHUNK;
     const d = Math.hypot(Math.max(x0 - x, 0, x - x0 - CHUNK), Math.max(z0 - z, 0, z - z0 - CHUNK));
-    return { d, lod: d < 140 ? this.nearSeg : d < 420 ? 56 : d < 1000 ? 28 : 16 };
+    if (this.mobile) return { d, lod: d < 140 ? this.nearSeg : d < 420 ? 20 : d < 1000 ? 12 : 8 };
+    return { d, lod: d < 140 ? this.nearSeg : d < 420 ? 32 : d < 1000 ? 16 : 10 };
   }
 
   private apply(i: number, lod: number) {
@@ -251,6 +263,7 @@ export class Terrain {
   }
 
   update(x: number, z: number) {
+    if (this.mobile && ++this.tick % 3 !== 0) return;
     this.queue.length = 0;
     this.chunks.forEach((c, i) => {
       const w = this.want(c, x, z);
@@ -281,12 +294,23 @@ function rockGeometry(seed: number, detail: number) {
     p.setXYZ(i, v.x, v.y, v.z);
   }
   g.computeVertexNormals();
+  g.computeBoundingBox();
+  g.computeBoundingSphere();
   return g;
 }
 
 const clearSpots = [
-  { ...SITES.base, r: 75 },
+  { ...SITES.base, r: 78 },
+  { ...SITES.starship2, r: 28 },
+  { ...SITES.starship3, r: 28 },
   ...SITES.samples.map((s) => ({ ...s, r: 9 })),
+  ...SITES.relays.map((s) => ({ ...s, r: 16 })),
+  ...SITES.lostBots.map((s) => ({ ...s, r: 11 })),
+  { ...SITES.crash, r: 22 },
+  { ...SITES.chute, r: 18 },
+  ...VENTS.map((v) => ({ x: v.x, z: v.z, r: 11 })),
+  ...ARCHES.map((a) => ({ x: a.x, z: a.z, r: a.span * 0.45 })),
+  ...RAMPS.map((r) => ({ x: r.x, z: r.z, r: r.len * 0.85 })),
   { ...SITES.pip, r: 12 },
   { ...SITES.okafor, r: 10 },
   ...SITES.pods.map((s) => ({ ...s, r: 12 })),
@@ -307,7 +331,7 @@ class Scatter {
     private seed: number,
     shadows: boolean,
   ) {
-    const cap = Math.ceil((((radius * 2 + 1) ** 2) * per) / geos.length) + 40;
+    const cap = Math.ceil((((radius * 2 + 1) ** 2) * per * 1.7) / geos.length) + 80;
     for (const g of geos) {
       const m = new THREE.InstancedMesh(g, mat, cap);
       m.frustumCulled = false;
@@ -357,24 +381,24 @@ export class Rocks {
   colliders: Collider[] = [];
   private scatters: Scatter[];
 
-  constructor() {
+  constructor(mobile = false) {
     const mat = new THREE.MeshStandardMaterial({ color: 0x8a4630, roughness: 0.92, flatShading: true });
     const dark = new THREE.MeshStandardMaterial({ color: 0x5c352a, roughness: 0.9, flatShading: true });
     const small = [rockGeometry(1, 1), rockGeometry(2, 1), rockGeometry(3, 1)];
     this.scatters = [
-      new Scatter(small, mat, 30, 7, 6, 0.12, 0.75, 11, true),
-      new Scatter([rockGeometry(7, 0), rockGeometry(8, 0)], dark, 8, 7, 16, 0.025, 0.14, 99, false),
+      new Scatter(small, mat, 30, mobile ? 3 : 5, mobile ? 3 : 5, 0.12, 0.75, 11, !mobile),
+      new Scatter([rockGeometry(7, 0), rockGeometry(8, 0)], dark, 8, mobile ? 3 : 5, mobile ? 5 : 12, 0.025, 0.14, 99, false),
     ];
     for (const s of this.scatters) this.group.add(...s.meshes);
 
     // large boulders across the whole map
-    const big = [rockGeometry(11, 3), rockGeometry(12, 3), rockGeometry(13, 3)];
+    const big = [rockGeometry(11, 2), rockGeometry(12, 2), rockGeometry(13, 2)];
     const r = rng(77);
     const o = new THREE.Object3D();
     // grouped in sectors so frustum culling works
     const sectors = new Map<string, THREE.Matrix4[]>();
     let n = 0;
-    while (n < 1900) {
+    while (n < 1500) {
       const cx = (r() - 0.5) * 3900;
       const cz = (r() - 0.5) * 3900;
       const cluster = 1 + Math.floor(r() * 4);
@@ -398,7 +422,10 @@ export class Rocks {
       list.forEach((mx, i) => m.setMatrixAt(i, mx));
       m.castShadow = true;
       m.receiveShadow = true;
+      m.computeBoundingBox();
       m.computeBoundingSphere();
+      if (m.boundingSphere) m.boundingSphere.radius += 12;
+      m.frustumCulled = true;
       this.group.add(m);
     });
   }

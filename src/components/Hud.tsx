@@ -53,7 +53,7 @@ export function Hud({ game, hud, touch, onMap }: { game: Game; hud: HudState; to
   return (
     <div className="pointer-events-none absolute inset-0 select-none">
       {/* status */}
-      <div className="absolute left-3 top-3 w-44 rounded-md border border-white/10 bg-black/45 p-3 backdrop-blur-sm md:w-60">
+      <div className="absolute left-3 top-3 w-44 rounded-md border border-white/10 bg-black/65 p-3 md:w-60">
         <div className="mb-2 flex justify-between font-mono text-xs text-orange-300">
           <span>SOL {hud.sol}</span>
           <span>{hud.clock}</span>
@@ -74,8 +74,10 @@ export function Hud({ game, hud, touch, onMap }: { game: Game; hud: HudState; to
       </div>
 
       {/* objective */}
-      <div className="absolute right-3 top-3 w-44 rounded-md border-r-2 border-emerald-400 bg-black/45 p-3 text-right backdrop-blur-sm md:w-64">
-        <div className="text-[10px] uppercase tracking-[0.3em] text-emerald-300">Mission</div>
+      <div className="absolute right-3 top-3 w-44 rounded-md border-r-2 border-emerald-400 bg-black/65 p-3 text-right md:w-64">
+        <div className="text-[10px] uppercase tracking-[0.3em] text-emerald-300">
+          {hud.stage >= hud.maxLevel ? "Free Roam" : `Level ${hud.level}/${hud.maxLevel}`}
+        </div>
         <div className="text-sm font-bold text-white md:text-base">{hud.title}</div>
         <div className="mt-0.5 text-xs text-white/70">{hud.desc}</div>
         {hud.dist !== null && <div className="mt-1 font-mono text-xs text-emerald-200">{hud.dist > 1000 ? `${(hud.dist / 1000).toFixed(2)} km` : `${Math.round(hud.dist)} m`}</div>}
@@ -119,9 +121,21 @@ export function Hud({ game, hud, touch, onMap }: { game: Game; hud: HudState; to
         </div>
       )}
 
+      {/* board starship */}
+      {hud.nearShip && (
+        <button
+          type="button"
+          onClick={() => game.boardShip()}
+          className={`pointer-events-auto absolute left-1/2 -translate-x-1/2 cursor-pointer whitespace-nowrap rounded-sm border border-orange-300/70 bg-black/80 px-5 py-2 text-sm font-semibold text-white transition hover:border-orange-200 hover:bg-orange-500/25 ${hud.prompt ? "top-[70%]" : "top-[60%]"}`}
+        >
+          <span className="mr-2 rounded bg-orange-500 px-2 py-0.5 font-mono text-xs font-bold text-black">B</span>
+          Enter {hud.nearShip}
+        </button>
+      )}
+
       {/* radio */}
       {hud.radio && (
-        <div key={hud.radio.id} className={`fade-up absolute left-1/2 w-[min(92vw,540px)] lg:w-[min(46vw,560px)] -translate-x-1/2 rounded-md border-l-2 border-orange-400 bg-black/65 px-4 py-2.5 backdrop-blur-sm ${touch ? "top-36" : "bottom-4 md:bottom-6"}`}>
+        <div key={hud.radio.id} className={`fade-up absolute left-1/2 w-[min(92vw,540px)] lg:w-[min(46vw,560px)] -translate-x-1/2 rounded-md border-l-2 border-orange-400 bg-black/75 px-4 py-2.5 ${touch ? "top-36" : "bottom-4 md:bottom-6"}`}>
           <div className="text-[10px] font-bold uppercase tracking-[0.3em] text-orange-300">📡 {hud.radio.from}</div>
           <div className="text-sm text-white">{hud.radio.text}</div>
         </div>
@@ -138,14 +152,14 @@ export function Hud({ game, hud, touch, onMap }: { game: Game; hud: HudState; to
             ODO {(hud.odo / 1000).toFixed(2)} km · ALT {Math.round(hud.alt)} m
           </div>
           <div className="text-[10px] uppercase tracking-widest text-white/50">
-            {hud.cam} · Finds {hud.finds}/{hud.totalFinds} · Crew {hud.crew}
+            {hud.cam} · Finds {hud.finds}/{hud.totalFinds} · Crew {hud.crew} · Ships {hud.shipsLanded}/3 · Bots {hud.botsRescued}/3
           </div>
         </div>
       )}
 
       {/* minimap */}
       <button onClick={onMap} className={`pointer-events-auto absolute right-3 h-28 w-28 cursor-pointer rounded-full border-2 border-white/30 shadow-2xl md:h-44 md:w-44 ${touch ? "top-40" : "bottom-3"}`} aria-label="Open map">
-        <MapView game={game} hud={hud} size={176} span={520} round />
+        <MapView game={game} hud={hud} size={touch ? 112 : 176} span={520} round />
       </button>
 
       {hud.hibernating && (

@@ -14,6 +14,7 @@ export class Particles {
   private grav: Float32Array;
   private a0: Float32Array;
   private head = 0;
+  private active = false;
   scale = { value: 600 };
   light = { value: new THREE.Color(1, 1, 1) };
 
@@ -66,14 +67,18 @@ export class Particles {
     this.life[i] = this.max[i] = life;
     this.grow[i] = grow;
     this.grav[i] = grav;
+    this.active = true;
   }
 
   update(dt: number) {
+    if (!this.active) return;
+    let alive = 0;
     for (let i = 0; i < this.n; i++) {
       if (this.life[i] <= 0) {
-        this.data[i * 2 + 1] = 0;
+        if (this.data[i * 2 + 1] !== 0) this.data[i * 2 + 1] = 0;
         continue;
       }
+      alive++;
       this.life[i] -= dt;
       this.vel[i * 3 + 1] -= this.grav[i] * dt;
       for (let k = 0; k < 3; k++) this.pos[i * 3 + k] += this.vel[i * 3 + k] * dt;
@@ -83,6 +88,7 @@ export class Particles {
     }
     const a = this.points.geometry.attributes;
     a.position.needsUpdate = a.color.needsUpdate = a.data.needsUpdate = true;
+    if (alive === 0) this.active = false;
   }
 }
 

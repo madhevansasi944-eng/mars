@@ -9,6 +9,7 @@ const CONTROLS: [string, string][] = [
   ["Shift", "Boost"],
   ["Space", "Brake"],
   ["E (hold)", "Scan / rescue / drill"],
+  ["B", "Enter / exit Starship"],
   ["F", "Radar pulse"],
   ["C", "Camera mode"],
   ["Mouse drag / wheel", "Look & zoom"],
@@ -133,6 +134,84 @@ export default function App() {
                 ))}
               </div>
               <Btn primary onClick={() => game.resume()}>Resume</Btn>
+            </div>
+          )}
+
+          {phase === "interior" && hud.interior && (
+            <div className="pointer-events-none absolute inset-0 z-10 select-none">
+              <div className="absolute left-4 top-4 rounded-sm border-l-2 border-orange-400 bg-black/75 px-4 py-2.5 text-white">
+                <div className="text-[10px] uppercase tracking-[0.35em] text-orange-300">Inside Starship · {hud.interior.role}</div>
+                <div className="text-lg font-black uppercase tracking-[0.18em]">{hud.interior.ship}</div>
+                <div className="mt-1 font-mono text-[11px] text-white/70">
+                  BAT {Math.round((hud.battery / hud.capacity) * 100)}% · INT {Math.round(hud.integrity)}%
+                </div>
+              </div>
+
+              <div className="pointer-events-auto absolute right-4 top-4 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => game.exitShip()}
+                  className="cursor-pointer rounded-sm border border-emerald-400/70 bg-black/80 px-4 py-2 text-xs font-semibold uppercase tracking-[0.2em] text-emerald-200 transition hover:bg-emerald-500/20"
+                >
+                  <span className="mr-1.5 rounded bg-emerald-400 px-1.5 py-0.5 font-mono text-[10px] font-bold text-black">B</span>
+                  Exit to Mars
+                </button>
+              </div>
+
+              {hud.interior.station && (
+                <button
+                  type="button"
+                  onClick={() => game.interiorInteract()}
+                  className="pointer-events-auto absolute left-1/2 top-[64%] -translate-x-1/2 cursor-pointer whitespace-nowrap rounded-sm border border-white/35 bg-black/80 px-5 py-2 text-sm text-white transition hover:border-orange-300"
+                >
+                  <span className="mr-2 rounded bg-orange-500 px-2 py-0.5 font-mono text-xs font-bold text-black">E</span>
+                  {hud.interior.station}
+                </button>
+              )}
+
+              {hud.radio && (
+                <div key={hud.radio.id} className="fade-up absolute bottom-5 left-1/2 w-[min(92vw,560px)] -translate-x-1/2 rounded-sm border-l-2 border-orange-400 bg-black/80 px-4 py-2.5 text-white">
+                  <div className="text-[10px] font-bold uppercase tracking-[0.3em] text-orange-300">📡 {hud.radio.from}</div>
+                  <div className="text-sm">{hud.radio.text}</div>
+                </div>
+              )}
+
+              {!touch && !hud.radio && (
+                <div className="absolute bottom-4 left-1/2 -translate-x-1/2 whitespace-nowrap text-xs tracking-[0.18em] text-white/60">
+                  WASD / Arrows move · Drag to look · E interact · B / Esc exit
+                </div>
+              )}
+
+              {touch && <TouchControls game={game} />}
+
+              {hud.interior.fade > 0.01 && (
+                <div className="absolute inset-0 bg-black" style={{ opacity: hud.interior.fade }} />
+              )}
+            </div>
+          )}
+
+          {phase === "cutscene" && hud.cutscene && (
+            <div className="pointer-events-none absolute inset-0 z-10">
+              <div className="absolute inset-x-0 top-0 h-[9vh] bg-black" />
+              <div className="absolute inset-x-0 bottom-0 h-[9vh] bg-black" />
+              <div className="absolute inset-x-4 top-[13%] text-center text-white drop-shadow-[0_2px_12px_black]">
+                <div className="text-[11px] uppercase tracking-[0.5em] text-orange-300">{hud.cutscene.subtitle}</div>
+                <div className="mt-1 text-3xl font-black uppercase tracking-[0.2em] md:text-5xl">{hud.cutscene.title}</div>
+              </div>
+              <div className="absolute inset-x-4 bottom-[12vh] mx-auto max-w-2xl text-center text-white drop-shadow-[0_1px_6px_black]">
+                <span className="mr-2 font-mono text-xs uppercase tracking-[0.25em] text-orange-300">{hud.cutscene.speaker}</span>
+                <span className="text-sm md:text-base">“{hud.cutscene.line}”</span>
+              </div>
+              <div className="pointer-events-auto absolute bottom-[2.2vh] right-5 flex items-center gap-3">
+                <span className="hidden text-[10px] uppercase tracking-[0.25em] text-white/45 sm:inline">Space / Enter</span>
+                <button
+                  type="button"
+                  onClick={() => game.skipCutscene()}
+                  className="cursor-pointer rounded-sm border border-white/35 bg-black/70 px-4 py-1 text-xs font-semibold uppercase tracking-[0.25em] text-white transition hover:border-orange-300 hover:text-orange-200"
+                >
+                  Skip
+                </button>
+              </div>
             </div>
           )}
 

@@ -6,11 +6,25 @@ export const WORLD = HALF * 2;
 export const SITES = {
   base: { x: 0, z: 0 },
   starship: { x: 34, z: -46 },
+  starship2: { x: -78, z: -56 },
+  starship3: { x: 96, z: 24 },
   samples: [
     { x: 250, z: -190 },
     { x: -360, z: -140 },
     { x: 130, z: 430 },
   ],
+  relays: [
+    { x: -500, z: -460, name: "Sentinel Relay" },
+    { x: 560, z: 160, name: "Ridge Relay" },
+    { x: -340, z: 860, name: "Dune Relay" },
+  ],
+  lostBots: [
+    { x: -640, z: -120, name: "Bolt-7" },
+    { x: 420, z: 680, name: "Kip-4" },
+    { x: 180, z: -690, name: "Milo-9" },
+  ],
+  crash: { x: 1020, z: -560 },
+  chute: { x: -820, z: 260 },
   pip: { x: -720, z: 540 },
   okafor: { x: 900, z: 778 },
   ice: { x: -920, z: -1100 },
@@ -21,6 +35,43 @@ export const SITES = {
     { x: 1150, z: -900 },
   ],
 };
+
+export const SENTINELS: { cx: number; cz: number; r: number; speed: number; phase: number }[] = [
+  { cx: 990, cz: -520, r: 46, speed: 0.42, phase: 0.0 },
+  { cx: 1080, cz: -590, r: 58, speed: -0.34, phase: 2.1 },
+  { cx: 880, cz: -560, r: 42, speed: 0.38, phase: 4.2 },
+];
+
+export const VENTS: { x: number; z: number; period: number; offset: number; power: number }[] = [
+  { x: 880, z: -460, period: 7.5, offset: 0.0, power: 1.0 },
+  { x: 960, z: -410, period: 6.2, offset: 2.1, power: 0.85 },
+  { x: 1090, z: -440, period: 8.4, offset: 4.3, power: 1.1 },
+  { x: 940, z: -670, period: 6.9, offset: 1.5, power: 0.9 },
+  { x: 1120, z: -650, period: 9.0, offset: 3.4, power: 1.15 },
+  { x: 780, z: -580, period: 7.8, offset: 5.0, power: 0.95 },
+  { x: 1180, z: -510, period: 6.4, offset: 0.8, power: 1.0 },
+  { x: -840, z: -980, period: 10.5, offset: 2.6, power: 0.7 },
+  { x: -1020, z: -1040, period: 11.2, offset: 6.1, power: 0.75 },
+];
+
+export const ARCHES: { x: number; z: number; yaw: number; span: number; height: number; seed: number }[] = [
+  { x: 380, z: 750, yaw: 0.42, span: 44, height: 22, seed: 3 },
+  { x: 1120, z: 680, yaw: 1.12, span: 48, height: 24, seed: 7 },
+  { x: -640, z: -340, yaw: -0.5, span: 36, height: 18, seed: 11 },
+  { x: -920, z: 20, yaw: 0.25, span: 40, height: 19, seed: 17 },
+  { x: 660, z: -420, yaw: 0.8, span: 38, height: 20, seed: 23 },
+  { x: -600, z: -860, yaw: -0.35, span: 46, height: 23, seed: 29 },
+  { x: 120, z: 980, yaw: 0.15, span: 34, height: 17, seed: 31 },
+];
+
+export const RAMPS: { x: number; z: number; yaw: number; len: number; width: number; h: number }[] = [
+  { x: -120, z: 180, yaw: -0.55, len: 28, width: 12, h: 4.5 },
+  { x: 240, z: 260, yaw: 0.9, len: 32, width: 14, h: 5.2 },
+  { x: -700, z: -10, yaw: -1.1, len: 36, width: 16, h: 6.4 },
+  { x: 420, z: -260, yaw: 0.4, len: 30, width: 13, h: 5.0 },
+  { x: -100, z: 720, yaw: 0.1, len: 30, width: 14, h: 4.8 },
+  { x: 740, z: 540, yaw: 0.65, len: 28, width: 12, h: 4.5 },
+];
 
 export const CANYON: [number, number][] = [
   [200, 640],
@@ -66,6 +117,12 @@ export function canyonDist(x: number, z: number) {
   return d;
 }
 
+export function calderaAmount(x: number, z: number) {
+  const d = Math.hypot(x - SITES.crash.x, z - SITES.crash.z);
+  if (d > 380) return 0;
+  return 1 - smooth(120, 380, d);
+}
+
 const MESAS = [
   { x: -520, z: -620, r: 90, h: 46 },
   { x: -380, z: -720, r: 50, h: 30 },
@@ -74,6 +131,8 @@ const MESAS = [
   { x: 850, z: -350, r: 70, h: 38 },
   { x: -150, z: -950, r: 100, h: 42 },
   { x: 1500, z: 1300, r: 190, h: 95 },
+  { x: -1150, z: -380, r: 95, h: 52 },
+  { x: 400, z: 1380, r: 120, h: 60 },
 ];
 
 function rawHeight(x: number, z: number) {
@@ -90,6 +149,14 @@ function rawHeight(x: number, z: number) {
     h += Math.pow(1 - Math.abs(s), 1.8) * 4.2 * dm;
   }
 
+  // volcanic caldera ridges around the north-east crash basin
+  const cal = calderaAmount(x, z);
+  if (cal > 0) {
+    const d = Math.hypot(x - SITES.crash.x, z - SITES.crash.z);
+    const rim = Math.exp(-((d - 280) * (d - 280)) / 6500);
+    h += rim * 18 - cal * 9 + Math.sin(fbm(x / 48, z / 48, 3) * 8) * cal * 1.6;
+  }
+
   // mesas
   for (const m of MESAS) {
     const dx = x - m.x;
@@ -100,6 +167,26 @@ function rawHeight(x: number, z: number) {
     if (t > 0) {
       const terr = t + Math.sin(t * Math.PI * 6) * 0.035;
       h += terr * m.h + t * (vnoise(x / 17, z / 17) - 0.5) * 4;
+    }
+  }
+
+  // natural basalt jump ramps for low-gravity airtime
+  for (const rp of RAMPS) {
+    const dx = x - rp.x;
+    const dz = z - rp.z;
+    if (Math.abs(dx) > rp.len || Math.abs(dz) > rp.len) continue;
+    const cs = Math.cos(rp.yaw);
+    const sn = Math.sin(rp.yaw);
+    const u = dx * sn + dz * cs; // forward along ramp
+    const v = dx * cs - dz * sn; // sideways
+    if (Math.abs(v) > rp.width * 0.75 || u < -rp.len * 0.6 || u > rp.len * 0.55) continue;
+    const wMask = 1 - smooth(rp.width * 0.38, rp.width * 0.72, Math.abs(v));
+    if (u <= rp.len * 0.38) {
+      const f = smooth(-rp.len * 0.55, rp.len * 0.38, u);
+      h += Math.pow(f, 1.55) * rp.h * wMask;
+    } else {
+      const drop = 1 - smooth(rp.len * 0.38, rp.len * 0.54, u);
+      h += drop * rp.h * wMask;
     }
   }
 
@@ -136,8 +223,14 @@ const flats: { x: number; z: number; r: number; h: number }[] = [];
 function init() {
   const r = rng(1997);
   const keepOut = [
-    { ...SITES.base, r: 150 },
+    { ...SITES.base, r: 175 },
+    { ...SITES.starship2, r: 45 },
+    { ...SITES.starship3, r: 45 },
     ...SITES.samples.map((s) => ({ ...s, r: 40 })),
+    ...SITES.relays.map((s) => ({ ...s, r: 45 })),
+    ...SITES.lostBots.map((s) => ({ ...s, r: 32 })),
+    { ...SITES.crash, r: 90 },
+    { ...SITES.chute, r: 45 },
     { ...SITES.pip, r: 50 },
     { ...SITES.okafor, r: 90 },
     { ...SITES.ice, r: 260 },
@@ -154,10 +247,17 @@ function init() {
     n++;
   }
   addCrater({ x: SITES.ice.x, z: SITES.ice.z, r: 210, d: 30 });
+  addCrater({ x: SITES.crash.x, z: SITES.crash.z, r: 38, d: 6 });
 
   const addFlat = (x: number, z: number, rad: number) => flats.push({ x, z, r: rad, h: rawHeight(x, z) });
-  addFlat(0, 0, 95);
+  addFlat(0, 0, 125);
+  addFlat(SITES.starship2.x, SITES.starship2.z, 26);
+  addFlat(SITES.starship3.x, SITES.starship3.z, 26);
   for (const s of SITES.samples) addFlat(s.x, s.z, 12);
+  for (const s of SITES.relays) addFlat(s.x, s.z, 16);
+  for (const s of SITES.lostBots) addFlat(s.x, s.z, 11);
+  addFlat(SITES.crash.x, SITES.crash.z, 14);
+  addFlat(SITES.chute.x, SITES.chute.z, 14);
   addFlat(SITES.pip.x, SITES.pip.z, 16);
   addFlat(SITES.okafor.x, SITES.okafor.z, 9);
   for (const s of SITES.pods) addFlat(s.x, s.z, 14);

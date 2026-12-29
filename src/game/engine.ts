@@ -4,26 +4,30 @@ import { RenderPass } from "three/examples/jsm/postprocessing/RenderPass.js";
 import { UnrealBloomPass } from "three/examples/jsm/postprocessing/UnrealBloomPass.js";
 import { OutputPass } from "three/examples/jsm/postprocessing/OutputPass.js";
 import { ShaderPass } from "three/examples/jsm/postprocessing/ShaderPass.js";
-import { SITES, HALF, heightAt, iceAmount, canyonDist } from "./world";
+import { SITES, VENTS, ARCHES, SENTINELS, HALF, heightAt, iceAmount, canyonDist, calderaAmount } from "./world";
 import { Terrain, Rocks, Collider } from "./terrain";
 import { Sky } from "./sky";
-import { makeRover, makeAstronaut, makeStarship, makeHabitat, makePod, updateSuspension, mesh, Astronaut, WHEEL_R } from "./models";
+import { makeRover, makeAstronaut, makeStarship, makeStarshipInterior, makeLandingPad, makeHabitat, makePod, makeRelayTower, makeWreckedSatellite, makeRockArch, makeParachuteWreck, makeCrystalSpire, makeGeyserVent, makeTrailMarker, makeDrone, makeCargoBot, makeSentinelBot, updateSuspension, mesh, Astronaut, RelayModel, DroneModel, CargoBotModel, SentinelModel, StarshipInterior, InteriorStation, ShipId, WHEEL_R } from "./models";
 import { Particles, Tracks, DustDevils } from "./effects";
 import { Audio3 } from "./audio";
 import { clamp, lerp, smooth, rng } from "./noise";
 
-export type Phase = "loading" | "menu" | "playing" | "paused" | "dead" | "launch" | "ending";
+export type Phase = "loading" | "menu" | "cutscene" | "playing" | "interior" | "paused" | "dead" | "launch" | "ending";
 export interface Marker { name: string; x: number; z: number; kind: "goal" | "base" | "pod" | "find" }
 export interface HudState {
   phase: Phase; progress: number;
   battery: number; capacity: number; integrity: number; dust: number; temp: number; speed: number;
   sol: number; clock: string; storm: number; charge: number; heading: number; odo: number; alt: number;
-  stage: number; title: string; desc: string; dist: number | null;
+  stage: number; level: number; maxLevel: number; title: string; desc: string; dist: number | null;
   markers: (Marker & { bearing: number; dist: number })[];
   prompt: string; hold: number; radio: { from: string; text: string; id: number } | null;
   lyric: number; region: string; lights: boolean; cam: string; hibernating: boolean; countdown: number;
+  cutscene: { title: string; subtitle: string; speaker: string; line: string } | null;
   way: { x: number; y: number; dist: number; on: boolean } | null;
   muted: boolean; high: boolean; deathReason: string; finds: number; totalFinds: number; crew: string;
+  shipsLanded: number; botsRescued: number;
+  nearShip: string | null;
+  interior: { ship: string; role: string; station: string; fade: number } | null;
 }
 
 const CAMS = ["CHASE", "MASTCAM", "DRONE", "CINEMA"];
@@ -42,6 +46,10 @@ const LORE = [
   "Olivine crystals, green as a memory of Earth.",
   "A perfectly layered sandstone – a diary of ten thousand windy seasons.",
   "Gypsum streak. Another whisper of water.",
+  "Black-box fragment from an early Mars orbiter, still faintly warm.",
+  "Wind-carved ventifact stone shaped by a million Martian dust storms.",
+  "Frozen CO2 clathrate shard sparkling beneath the frost.",
+  "Silica-rich sinter crust — proof an ancient hot spring bubbled here!",
 ];
 
 const gradeShader = {
@@ -72,17 +80,45 @@ export class Game {
   private keys = new Set<string>();
   private renderer: THREE.WebGLRenderer;
   private scene = new THREE.Scene();
-  private camera = new THREE.PerspectiveCamera(58, 1, 0.3, 9000);
+  private camera = new THREE.PerspectiveCamera(58, 1, 0.12, 9000);
   private composer!: EffectComposer;
+  private renderPass!: RenderPass;
   private bloom!: UnrealBloomPass;
   private grade!: ShaderPass;
+  private interiors = new Map<ShipId, StarshipInterior>();
+  private activeShip: ShipId | null = null;
+  private inPos = new THREE.Vector3(0, 0, 2.8);
+  private inYaw = 0;
+  private inPitch = 0;
+  private inStation: InteriorStation | null = null;
+  private inFade = 0;
+  private nearShipId: ShipId | null = null;
   private terrain = new Terrain();
-  private rocks = new Rocks();
+  private rocks!: Rocks;
   private sky = new Sky();
   private sun = new THREE.DirectionalLight(0xffe4c8, 3);
   private hemi = new THREE.HemisphereLight(0xd8a57c, 0x5a2a18, 0.9);
   private rover = makeRover();
-  private ship = makeStarship();
+  private ship = makeStarship("ARES HOPE");
+  private ship2 = makeStarship("ARES II");
+  private ship3 = makeStarship("ARES III");
+  private flame2!: THREE.Group;
+  private flame3!: THREE.Group;
+  private ship2Landed = false;
+  private ship3Landed = false;
+  private pendingShip3 = false;
+  private drone: DroneModel = makeDrone();
+  private cargoBots: { model: CargoBotModel; homeX: number; homeZ: number; goalX: number; goalZ: number; wait: number }[] = [];
+  private lostBots: { model: CargoBotModel; x: number; z: number; name: string; rescued: boolean }[] = [];
+  private sentinels: { model: SentinelModel; cx: number; cz: number; r: number; speed: number; phase: number; x: number; z: number; stun: number }[] = [];
+  private flyby!: THREE.Mesh;
+  private flybyT = 18;
+  private cutKind: "" | "intro" | "ship2" | "ship3" = "";
+  private cutT = 0;
+  private cutInfo: HudState["cutscene"] = null;
+  private solarBonus = 1;
+  private boostBonus = 1;
+  private sentinelZapT = 0;
   private pip = makeRover(true);
   private dust = new Particles(2200);
   private fire = new Particles(900, true);
@@ -93,12 +129,31 @@ export class Game {
   private crew: { a: Astronaut; name: string; home: THREE.Vector3; goal: THREE.Vector3; wait: number; t: number }[] = [];
   private okafor = makeAstronaut(0x2f8f4e);
   private samples: THREE.Group[] = [];
+  private relays: { model: RelayModel; online: boolean; x: number; z: number; name: string }[] = [];
   private finds: { x: number; z: number; obj: THREE.Object3D; got: boolean }[] = [];
   private beacons: THREE.Mesh[] = [];
   private pulse!: THREE.Mesh;
   private pulseT = -1;
   private flame!: THREE.Group;
   private mapCanvas = document.createElement("canvas");
+  private airTime = 0;
+  private ventTimer = 0;
+  private crashSmokeT = 0;
+  private ventHissT = 0;
+  private steamCol = new THREE.Color(0xd2e4ee);
+  private smokeCol = new THREE.Color(0x524642);
+  private sparkCol = new THREE.Color(3.2, 1.8, 0.5);
+  private empCol = new THREE.Color(0.5, 2.2, 4.0);
+  private _vPos = new THREE.Vector3();
+  private _vVel = new THREE.Vector3();
+  private _lightDir = new THREE.Vector3();
+  private _right = new THREE.Vector3();
+  private _wheelPos = new THREE.Vector3();
+  private _sunDay = new THREE.Color(0xffe9d2);
+  private _nightSky = new THREE.Color(0x56628c);
+  private isSoftwareGl = false;
+  private isMobile = false;
+  private frameTimer = 0;
 
   private phase: Phase = "loading";
   private progress = 0;
@@ -155,9 +210,24 @@ export class Game {
   private off: (() => void)[] = [];
 
   constructor(private el: HTMLElement, private onHud: (s: HudState) => void) {
+    this.isSoftwareGl = (() => {
+      const gl = document.createElement("canvas").getContext("webgl2");
+      if (!gl) return true;
+      const ext = gl.getExtension("WEBGL_debug_renderer_info");
+      const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+      const gpu = String(gl.getParameter(param));
+      gl.getExtension("WEBGL_lose_context")?.loseContext();
+      return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+    })();
+    this.isMobile =
+      window.matchMedia("(pointer: coarse)").matches ||
+      /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+    this.high = !this.isMobile && !this.isSoftwareGl;
+    this.terrain.setMobile(this.isMobile);
+    this.rocks = new Rocks(this.isMobile);
     const r = (this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: "high-performance" }));
-    r.setPixelRatio(Math.min(devicePixelRatio, 1.5));
-    r.shadowMap.enabled = true;
+    r.setPixelRatio(this.isSoftwareGl || (this.isMobile && !this.high) ? 1 : Math.min(devicePixelRatio, this.isMobile ? 1.1 : 1.25));
+    r.shadowMap.enabled = this.high && !this.isSoftwareGl;
     r.shadowMap.type = THREE.PCFShadowMap;
     r.toneMapping = THREE.ACESFilmicToneMapping;
     r.toneMappingExposure = 1.0;
@@ -168,6 +238,7 @@ export class Game {
     this.buildScene();
     this.bind();
     this.resize();
+    if (!this.isSoftwareGl) r.compile(this.scene, this.camera);
     this.load();
   }
 
@@ -186,10 +257,12 @@ export class Game {
 
   /* ------------------------------------------------ setup */
   private setupPost() {
-    const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 4 });
+    const rt = new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples: 0 });
     this.composer = new EffectComposer(this.renderer, rt);
-    this.composer.addPass(new RenderPass(this.scene, this.camera));
-    this.bloom = new UnrealBloomPass(new THREE.Vector2(512, 512), 0.32, 0.5, 1.3);
+    this.renderPass = new RenderPass(this.scene, this.camera);
+    this.composer.addPass(this.renderPass);
+    this.bloom = new UnrealBloomPass(new THREE.Vector2(256, 256), 0.28, 0.45, 1.35);
+    this.bloom.enabled = !this.isSoftwareGl;
     this.composer.addPass(this.bloom);
     this.composer.addPass(new OutputPass());
     this.grade = new ShaderPass(gradeShader);
@@ -212,8 +285,8 @@ export class Game {
     const s = this.scene;
     s.add(this.sky.mesh, this.sky.moons, this.sky.backdrop, this.terrain.group, this.rocks.group);
     s.add(this.hemi, this.sun, this.sun.target);
-    this.sun.castShadow = true;
-    this.sun.shadow.mapSize.set(2048, 2048);
+    this.sun.castShadow = this.high && !this.isSoftwareGl;
+    this.sun.shadow.mapSize.set(this.isMobile ? 512 : 1024, this.isMobile ? 512 : 1024);
     const sc = this.sun.shadow.camera;
     sc.left = sc.bottom = -55;
     sc.right = sc.top = 55;
@@ -244,6 +317,9 @@ export class Game {
     pm.dispose();
 
     s.add(this.rover.root, this.dust.points, this.fire.points, this.tracks.mesh);
+    this.rover.root.traverse((o) => {
+      if ((o as THREE.Mesh).isMesh) o.frustumCulled = false;
+    });
     for (const l of this.rocks.colliders) this.addCollider(l.x, l.z, l.r);
 
     // base
@@ -253,30 +329,88 @@ export class Game {
       const a = (i / 6) * Math.PI * 2 + 0.52;
       this.addCollider(SITES.starship.x + Math.cos(a) * 7.4, SITES.starship.z + Math.sin(a) * 7.4, 1);
     }
+    this.place(makeLandingPad(), SITES.starship2.x, SITES.starship2.z);
+    this.place(makeLandingPad(), SITES.starship3.x, SITES.starship3.z);
     this.place(makeHabitat(), HAB.x, HAB.z);
     for (const [x, z, rr] of [[0, 0, 6.5], [-13, 3, 4.9], [-4, -13, 5.5], [10, -11, 1.8], [10, -8, 1.6], [10, -14, 1.6], [-20, -9, 2.2], [6.5, 0, 1.6]])
       this.addCollider(HAB.x + x, HAB.z + z, rr);
+    for (let i = 0; i < 4; i++)
+      for (let j = 0; j < 3; j++) this.addCollider(HAB.x - 30 - j * 6.5, HAB.z + 4 + i * 4.2, 1.6);
     const habLight = new THREE.PointLight(0xffb870, 60, 40, 1.6);
     this.place(habLight, HAB.x + 9, HAB.z + 2, 4);
 
-    // flame for launch
-    this.flame = new THREE.Group();
-    const fm = (color: THREE.Color, r0: number, len: number) => {
-      const m = new THREE.Mesh(
-        new THREE.ConeGeometry(r0, len, 24, 1, true),
-        new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
-      );
-      m.rotation.x = Math.PI;
-      m.position.y = -len / 2;
-      this.flame.add(m);
+    // flames for Ares Hope, Ares II & Ares III
+    const makeFlame = () => {
+      const fg = new THREE.Group();
+      const fm = (color: THREE.Color, r0: number, len: number) => {
+        const m = new THREE.Mesh(
+          new THREE.ConeGeometry(r0, len, 24, 1, true),
+          new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.55, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }),
+        );
+        m.rotation.x = Math.PI;
+        m.position.y = -len / 2;
+        fg.add(m);
+      };
+      fm(new THREE.Color(5, 2, 0.6), 3.6, 24);
+      fm(new THREE.Color(5, 5, 8), 2, 11);
+      const fl = new THREE.PointLight(0xff9a4a, 3000, 250, 1.6);
+      fl.position.y = -6;
+      fg.add(fl);
+      fg.visible = false;
+      return fg;
     };
-    fm(new THREE.Color(5, 2, 0.6), 3.6, 24);
-    fm(new THREE.Color(5, 5, 8), 2, 11);
-    const fl = new THREE.PointLight(0xff9a4a, 3000, 250, 1.6);
-    fl.position.y = -6;
-    this.flame.add(fl);
-    this.flame.visible = false;
+    this.flame = makeFlame();
     this.ship.hull.add(this.flame);
+    this.flame2 = makeFlame();
+    this.ship2.hull.add(this.flame2);
+    this.flame3 = makeFlame();
+    this.ship3.hull.add(this.flame3);
+    for (const sh of [this.ship.root, this.ship2.root, this.ship3.root]) {
+      sh.traverse((o) => {
+        if ((o as THREE.Mesh).isMesh) o.frustumCulled = false;
+      });
+    }
+    this.ship2.root.visible = false;
+    this.ship3.root.visible = false;
+    this.place(this.ship2.root, SITES.starship2.x, SITES.starship2.z, 340);
+    this.place(this.ship3.root, SITES.starship3.x, SITES.starship3.z, 360);
+
+    // companion scout drone Luma
+    s.add(this.drone.root);
+    this.drone.root.position.set(START.x + 3.2, heightAt(START.x, START.z) + 5.2, START.z - 2);
+
+    // autonomous cargo bots rolling around Ares Base
+    [[-18, -14, 0xd88824], [12, -26, 0x2c8fd8]].forEach(([bx, bz, col], i) => {
+      const m = makeCargoBot(col, true);
+      this.place(m.root, bx, bz);
+      this.cargoBots.push({ model: m, homeX: bx, homeZ: bz, goalX: bx + (i ? 10 : -8), goalZ: bz + 8, wait: i * 1.5 });
+    });
+
+    // stranded field bots waiting to be rescued
+    SITES.lostBots.forEach((b, i) => {
+      const m = makeCargoBot([0xe06024, 0x28b89a, 0xd8b024][i % 3], false);
+      this.place(m.root, b.x, b.z, -0.05);
+      m.root.rotation.set(0.08, i * 1.8, -0.1);
+      this.addCollider(b.x, b.z, 1.3);
+      this.lostBots.push({ model: m, x: b.x, z: b.z, name: b.name, rescued: false });
+    });
+
+    // sentinel patrol drones around Geyser Caldera / Crash Basin
+    SENTINELS.forEach((sp) => {
+      const m = makeSentinelBot();
+      const x = sp.cx + Math.cos(sp.phase) * sp.r;
+      const z = sp.cz + Math.sin(sp.phase) * sp.r;
+      this.place(m.root, x, z, 9.5);
+      this.sentinels.push({ model: m, ...sp, x, z, stun: 0 });
+    });
+
+    // distant orbital ship flyby meteor/descent streak
+    this.flyby = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.15, 2.2, 65, 8, 1, true),
+      new THREE.MeshBasicMaterial({ color: new THREE.Color(4, 2.2, 1.0), transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false }),
+    );
+    this.flyby.visible = false;
+    s.add(this.flyby);
 
     // supply pods
     for (const pd of SITES.pods) {
@@ -321,8 +455,97 @@ export class Game {
       this.samples.push(g);
     });
 
-    // hidden discoveries
-    const spots = [[-80, 220], [640, 80], [-520, -380], [-1000, 320], [380, -950], [1100, 660], [-300, 1150], [-1450, -700]];
+    // relay towers
+    for (const rl of SITES.relays) {
+      const model = makeRelayTower();
+      this.place(model.root, rl.x, rl.z);
+      this.addCollider(rl.x, rl.z, 3.2);
+      this.relays.push({ model, online: false, x: rl.x, z: rl.z, name: rl.name });
+    }
+
+    // crashed orbital satellite & debris in caldera
+    const wreck = makeWreckedSatellite();
+    this.place(wreck, SITES.crash.x, SITES.crash.z);
+    this.addCollider(SITES.crash.x, SITES.crash.z, 3.8);
+
+    // collapsed entry parachute & heat shield in the dune field
+    const chute = makeParachuteWreck();
+    this.place(chute, SITES.chute.x, SITES.chute.z);
+    chute.rotation.y = 0.65;
+    {
+      const ca = Math.cos(0.65);
+      const sa = Math.sin(0.65);
+      this.addCollider(SITES.chute.x + (-5.5 * ca + 2.2 * sa), SITES.chute.z + (5.5 * sa + 2.2 * ca), 3.1);
+    }
+
+    // monumental natural sandstone arches (driveable underneath!)
+    for (const a of ARCHES) {
+      const arch = makeRockArch(a.span, a.height, a.seed);
+      arch.position.set(a.x, heightAt(a.x, a.z), a.z);
+      arch.rotation.y = a.yaw;
+      s.add(arch);
+      const half = a.span * 0.5;
+      const cx = Math.cos(a.yaw) * half;
+      const sx = -Math.sin(a.yaw) * half;
+      this.addCollider(a.x + cx, a.z + sx, a.span * 0.14);
+      this.addCollider(a.x - cx, a.z - sx, a.span * 0.14);
+    }
+
+    // active CO2 geyser vent mounds
+    VENTS.forEach((v, i) => {
+      const mound = makeGeyserVent(i + 19);
+      this.place(mound, v.x, v.z, -0.35);
+      this.addCollider(v.x, v.z, 2.5);
+    });
+
+    // crystal spires around Frost Crater and Echo Ridge overlook
+    const spireColors: [number, number][] = [
+      [0x7de8ff, 0x18a6d8],
+      [0x80ffd2, 0x1cc888],
+      [0xc79aff, 0x7b3fd8],
+    ];
+    const sr = rng(313);
+    for (let i = 0; i < 14; i++) {
+      const a = (i / 14) * Math.PI * 2 + sr() * 0.2;
+      const dist = 72 + sr() * 75;
+      const sx = SITES.ice.x + Math.cos(a) * dist;
+      const sz = SITES.ice.z + Math.sin(a) * dist;
+      const [col, em] = spireColors[i % 2];
+      const sp = makeCrystalSpire(col, em, 0.8 + sr() * 1.1, i + 50);
+      this.place(sp, sx, sz);
+      this.addCollider(sx, sz, 1.4);
+    }
+    const ridgeSpires = [[595, 195], [530, 130], [-470, -490], [285, -180], [-380, -110], [160, 440], [1050, -520]];
+    ridgeSpires.forEach(([sx, sz], i) => {
+      const [col, em] = spireColors[i % 3];
+      const sp = makeCrystalSpire(col, em, 0.7 + (i % 3) * 0.35, i + 120);
+      this.place(sp, sx, sz);
+      this.addCollider(sx, sz, 1.3);
+    });
+
+    // reflective trail marker pylons along routes out from Ares Base
+    const trail = (x0: number, z0: number, x1: number, z1: number, steps: number) => {
+      for (let i = 1; i < steps; i++) {
+        const t = i / steps;
+        const tx = lerp(x0, x1, t) + Math.sin(t * Math.PI * 3) * 8;
+        const tz = lerp(z0, z1, t) + Math.cos(t * Math.PI * 2) * 8;
+        const side = i % 2 === 0 ? 1 : -1;
+        this.place(makeTrailMarker(), tx + side * 4, tz);
+      }
+    };
+    trail(0, 0, SITES.samples[0].x, SITES.samples[0].z, 5);
+    trail(0, 0, SITES.samples[1].x, SITES.samples[1].z, 6);
+    trail(0, 0, SITES.samples[2].x, SITES.samples[2].z, 7);
+    trail(0, 0, SITES.relays[0].x, SITES.relays[0].z, 8);
+    trail(SITES.relays[0].x, SITES.relays[0].z, SITES.pip.x, SITES.pip.z, 9);
+    trail(0, 0, 260, 680, 9);
+
+    // hidden discoveries (12 across the 16 km² world)
+    const spots = [
+      [-80, 220], [640, 80], [-520, -380], [-1000, 320],
+      [380, -950], [1100, 660], [-300, 1150], [-1450, -700],
+      [1130, -490], [395, 765], [-850, 290], [-980, -1180],
+    ];
     const fmat = new THREE.MeshStandardMaterial({ color: 0x8a8f9a, roughness: 0.25, metalness: 0.95, emissive: 0x223844, flatShading: true });
     for (const [x, z] of spots) {
       const o = mesh(new THREE.IcosahedronGeometry(0.7, 0), fmat);
@@ -351,7 +574,7 @@ export class Game {
     s.add(this.pulse);
 
     // storm particles
-    const n = 3000;
+    const n = 1000;
     const sp = new Float32Array(n * 3);
     for (let i = 0; i < n * 3; i++) sp[i] = Math.random() * 60 - 30;
     const sg = new THREE.BufferGeometry();
@@ -362,9 +585,33 @@ export class Game {
     dx.fillStyle = "#fff";
     dx.arc(16, 16, 14, 0, 7);
     dx.fill();
-    this.stormP = new THREE.Points(sg, new THREE.PointsMaterial({ map: new THREE.CanvasTexture(dc), alphaTest: 0.05, color: 0xd29a6a, size: 0.09, transparent: true, opacity: 0, depthWrite: false }));
+    this.stormP = new THREE.Points(sg, new THREE.PointsMaterial({ map: new THREE.CanvasTexture(dc), alphaTest: 0.05, color: 0xd29a6a, size: 0.1, transparent: true, opacity: 0, depthWrite: false }));
     this.stormP.frustumCulled = false;
+    this.stormP.geometry.setDrawRange(0, this.isMobile ? 350 : 1000);
     s.add(this.stormP);
+
+    // keep hero/metal/thin structures visible when crossing close without disabling world terrain & rock culling
+    this.makeAlwaysVisible(s);
+  }
+
+  private makeAlwaysVisible(root: THREE.Object3D) {
+    const walk = (o: THREE.Object3D) => {
+      if (o === this.sky.mesh || o === this.sky.backdrop || o === this.terrain.group || o === this.rocks.group) return;
+      const m = o as THREE.Mesh;
+      if (m.isMesh || (o as THREE.InstancedMesh).isInstancedMesh) {
+        m.frustumCulled = false;
+        const mats = Array.isArray(m.material) ? m.material : [m.material];
+        for (const mat of mats) {
+          if (!mat || mat.side === THREE.BackSide) continue;
+          if (mat.side !== THREE.DoubleSide) {
+            mat.side = THREE.DoubleSide;
+            mat.needsUpdate = true;
+          }
+        }
+      }
+      for (const ch of o.children) walk(ch);
+    };
+    walk(root);
   }
 
   private sit(a: Astronaut) {
@@ -394,8 +641,13 @@ export class Game {
     });
     cv.addEventListener("pointermove", (e) => {
       if (!this.orbit.drag || e.pointerId !== id) return;
-      this.orbit.yaw -= (e.clientX - px) * 0.005;
-      this.orbit.pitch = clamp(this.orbit.pitch + (e.clientY - py) * 0.004, -0.15, 1.35);
+      if (this.phase === "interior") {
+        this.inYaw -= (e.clientX - px) * 0.0055;
+        this.inPitch = clamp(this.inPitch - (e.clientY - py) * 0.0045, -0.65, 0.72);
+      } else {
+        this.orbit.yaw -= (e.clientX - px) * 0.005;
+        this.orbit.pitch = clamp(this.orbit.pitch + (e.clientY - py) * 0.004, -0.15, 1.35);
+      }
       px = e.clientX; py = e.clientY;
       this.orbit.idle = 0;
     });
@@ -408,14 +660,20 @@ export class Game {
     }, { passive: false });
   }
 
+  private usePost() {
+    return this.high && !this.isSoftwareGl;
+  }
+
   private resize() {
     const w = this.el.clientWidth || window.innerWidth;
     const h = this.el.clientHeight || window.innerHeight;
-    const pr = Math.min(devicePixelRatio, this.high ? 1.5 : 1);
+    const pr = this.isSoftwareGl || (this.isMobile && !this.high) ? 1 : Math.min(devicePixelRatio, this.isMobile ? 1.1 : 1.25);
     this.renderer.setPixelRatio(pr);
     this.renderer.setSize(w, h);
-    this.composer.setPixelRatio(pr);
-    this.composer.setSize(w, h);
+    if (this.usePost()) {
+      this.composer.setPixelRatio(pr);
+      this.composer.setSize(w, h);
+    }
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.dust.scale.value = this.fire.scale.value = (h * pr) / (2 * Math.tan((this.camera.fov * Math.PI) / 360));
@@ -424,6 +682,7 @@ export class Game {
   dispose() {
     this.disposed = true;
     cancelAnimationFrame(this.raf);
+    clearTimeout(this.frameTimer);
     this.off.forEach((f) => f());
     this.audio.stopSong();
     this.audio.ctx?.close();
@@ -438,9 +697,16 @@ export class Game {
       return;
     }
     this.keys.add(code);
+    if (this.phase === "cutscene" && (code === "Space" || code === "Enter" || code === "Escape")) return this.skipCutscene();
+    if (this.phase === "interior") {
+      if (code === "Escape" || code === "KeyB") return this.exitShip();
+      if (code === "KeyE") return this.interiorInteract();
+      return;
+    }
     if (this.phase === "paused" && (code === "Escape" || code === "KeyP")) return this.resume();
     if (this.phase !== "playing") return;
     if (code === "Escape" || code === "KeyP") this.pause();
+    if (code === "KeyB" && this.nearShipId) return this.boardShip(this.nearShipId);
     if (code === "KeyC") {
       this.camMode = (this.camMode + 1) % CAMS.length;
       this.orbit.yaw = 0;
@@ -455,15 +721,224 @@ export class Game {
     if (code === "KeyR") this.unstuck();
   }
 
+  private shipDisplayName(id: ShipId) {
+    return id === "hope" ? "Ares Hope" : id === "ares2" ? "Ares II" : "Ares III";
+  }
+
+  private findNearShip(): ShipId | null {
+    const check = (site: { x: number; z: number }) => Math.hypot(this.pos.x - site.x, this.pos.z - (site.z + 15)) < 15.5;
+    if (!this.departed && check(SITES.starship)) return "hope";
+    if (this.ship2Landed && check(SITES.starship2)) return "ares2";
+    if (this.ship3Landed && check(SITES.starship3)) return "ares3";
+    return null;
+  }
+
+  boardShip(id?: ShipId) {
+    const target = id ?? this.nearShipId;
+    if (!target) return;
+    if (!this.interiors.has(target)) {
+      const built = makeStarshipInterior(target);
+      built.scene.environment = this.scene.environment;
+      built.scene.environmentIntensity = 0.85;
+      this.makeAlwaysVisible(built.scene);
+      this.interiors.set(target, built);
+    }
+    const cabin = this.interiors.get(target)!;
+    this.activeShip = target;
+    this.phase = "interior";
+    this.speed = 0;
+    this.hibernating = false;
+    this.inPos.set(0, 0, 2.8);
+    this.inYaw = 0;
+    this.inPitch = -0.02;
+    this.inStation = null;
+    this.inFade = 1;
+    this.renderPass.scene = cabin.scene;
+    this.camera.fov = 66;
+    this.camera.updateProjectionMatrix();
+    this.audio.beep("ok");
+    this.say(cabin.shipName, `Airlock sealed. Welcome aboard ${cabin.shipName}, Spark. Drag to look, WASD to move, E to interact, or B to exit.`);
+    this.emit();
+  }
+
+  exitShip() {
+    if (this.phase !== "interior" || !this.activeShip) return;
+    const site = this.activeShip === "hope" ? SITES.starship : this.activeShip === "ares2" ? SITES.starship2 : SITES.starship3;
+    const exited = this.shipDisplayName(this.activeShip);
+    this.activeShip = null;
+    this.inStation = null;
+    this.phase = "playing";
+    this.renderPass.scene = this.scene;
+    this.inFade = 1;
+    this.pos.set(site.x, heightAt(site.x, site.z + 17), site.z + 17);
+    this.heading = 0;
+    this.orbit.yaw = 0;
+    this.orbit.pitch = 0.25;
+    this.camera.fov = 58;
+    this.camera.updateProjectionMatrix();
+    this.audio.beep("click");
+    this.say("Spark", `Stepping back onto Mars from ${exited}.`);
+    this.emit();
+  }
+
+  interiorInteract() {
+    if (this.phase !== "interior" || !this.activeShip || !this.inStation) return;
+    const cabin = this.interiors.get(this.activeShip)!;
+    const id = this.inStation.id;
+    if (id === "exit") {
+      this.exitShip();
+      return;
+    }
+    if (id === "charge") {
+      this.battery = this.capacity;
+      this.integrity = 100;
+      this.dirt = 0;
+      this.audio.beep("ok");
+      this.say(cabin.shipName, "Spark docked to ship power bus. Battery 100%, chassis repaired, solar panels cleaned.");
+      return;
+    }
+    if (id === "console") {
+      this.audio.beep("scan");
+      if (this.activeShip === "hope") {
+        this.say("Ares Hope Console", `Ice propellant: ${this.ice}/3 cores · Crew: ${this.crew.length} surface personnel · Fleet landed: ${1 + (this.ship2Landed ? 1 : 0) + (this.ship3Landed ? 1 : 0)}/3.`);
+      } else if (this.activeShip === "ares2") {
+        this.say("Ares II Console", `Field bots rescued: ${this.lostBots.filter((b) => b.rescued).length}/3 · Solar grid bonus: ${Math.round((this.solarBonus - 1) * 100)}%.`);
+      } else {
+        this.say("Ares III Console", `Thruster cell boost: +${Math.round((this.boostBonus - 1) * 100)}% · Discoveries catalogued: ${this.finds.filter((f) => f.got).length}/${this.finds.length}.`);
+      }
+      return;
+    }
+    if (id === "holo") {
+      this.audio.beep("chirp");
+      const obj = this.objective();
+      const first = obj.targets[0];
+      if (first) {
+        const d = Math.round(Math.hypot(first.x - this.pos.x, first.z - this.pos.z));
+        this.say("Orbital Map", `Current mission — Level ${Math.min(12, this.stage + 1)}/12: ${obj.title}. Target ${first.name} is ${d} m away.`);
+      } else {
+        this.say("Orbital Map", "All primary missions complete. Mars is yours to explore!");
+      }
+    }
+  }
+
   start() {
     this.audio.init();
     this.audio.beep("chirp");
+    this.camMode = 0;
+    this.orbit.yaw = 0;
+    this.orbit.pitch = 0.22;
+    this.startCutscene("intro");
+  }
+
+  startCutscene(kind: "intro" | "ship2" | "ship3") {
+    this.cutKind = kind;
+    this.cutT = 0;
+    this.speed = 0;
+    this.phase = "cutscene";
+    this.hibernating = false;
+    if (kind === "intro") {
+      this.cutInfo = {
+        title: "Sol 1 · Ares Base",
+        subtitle: "Operation Red Horizon",
+        speaker: "Cmdr. Reyes",
+        line: "Spark, you're our eyes and wheels out there. Two fleet Starships are inbound — prepare the valley for touchdown.",
+      };
+    } else if (kind === "ship2") {
+      this.ship2.root.visible = true;
+      this.ship2.hull.position.y = 5;
+      this.ship2.root.position.y = heightAt(SITES.starship2.x, SITES.starship2.z) + 340;
+      this.flame2.visible = true;
+      this.audio.beep("alert");
+      this.cutInfo = {
+        title: "Starship Incoming · Ares II",
+        subtitle: "Cargo fleet descending on Ares Base",
+        speaker: "Eng. Novak",
+        line: "Relays locked! I see Ares II braking through the upper dust layer — brace for retro-burn!",
+      };
+    } else if (kind === "ship3") {
+      this.ship3.root.visible = true;
+      this.ship3.hull.position.y = 5;
+      this.ship3.root.position.y = heightAt(SITES.starship3.x, SITES.starship3.z) + 360;
+      this.flame3.visible = true;
+      this.audio.beep("alert");
+      this.cutInfo = {
+        title: "Starship Incoming · Ares III",
+        subtitle: "Rescue fleet arriving from Mars orbit",
+        speaker: "Cmdr. Reyes",
+        line: "Ares III is dropping in east of base! Two more Starships on deck — we're building a home here, Spark.",
+      };
+    }
+    this.emit();
+  }
+
+  skipCutscene() {
+    if (this.phase !== "cutscene") return;
+    const k = this.cutKind;
+    this.cutKind = "";
+    this.cutInfo = null;
     this.phase = "playing";
     this.camMode = 0;
     this.orbit.yaw = 0;
     this.orbit.pitch = 0.22;
-    this.say("Cmdr. Reyes", "Spark, this is Ares Base. You're our legs out there. The Starship can't lift off until the mission is complete.");
-    this.say("Cmdr. Reyes", "First job: scan three crystal outcrops. Follow the green light. Hold E when you're close.");
+    this.audio.beep("click");
+    if (k === "intro") {
+      this.say("Cmdr. Reyes", "First job: scan three crystal outcrops. Luma the scout drone will fly overhead. Hold E when you're close.");
+    } else if (k === "ship2") {
+      this.finishShipLanding(2);
+      this.stage = 3;
+      this.say("Dr. Chen", "Ares II touched down! Its field bots got scattered in the storm — rescue Bolt-7, Kip-4 and Milo-9 for a solar boost.");
+    } else if (k === "ship3") {
+      this.finishShipLanding(3);
+      this.boostBonus = 1.28;
+      this.stage = 7;
+      this.say("Eng. Novak", "Ares III delivered upgraded thruster cells — Spark's boost is 28% faster! Now hurry — Dr. Okafor's beacon is live in Valles Spark!");
+    }
+    this.emit();
+  }
+
+  private finishShipLanding(num: 2 | 3) {
+    if (num === 2 && !this.ship2Landed) {
+      this.ship2Landed = true;
+      this.ship2.root.visible = true;
+      this.ship2.root.position.y = heightAt(SITES.starship2.x, SITES.starship2.z);
+      this.flame2.visible = false;
+      this.addCollider(SITES.starship2.x, SITES.starship2.z, 5.2);
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2 + 0.52;
+        this.addCollider(SITES.starship2.x + Math.cos(a) * 7.4, SITES.starship2.z + Math.sin(a) * 7.4, 1);
+      }
+      this.cargoBots.push({
+        model: makeCargoBot(0x38d89a, true),
+        homeX: SITES.starship2.x + 12,
+        homeZ: SITES.starship2.z + 8,
+        goalX: SITES.starship2.x + 18,
+        goalZ: SITES.starship2.z + 18,
+        wait: 0.5,
+      });
+      const added = this.cargoBots[this.cargoBots.length - 1];
+      this.place(added.model.root, added.homeX, added.homeZ);
+    }
+    if (num === 3 && !this.ship3Landed) {
+      this.ship3Landed = true;
+      this.ship3.root.visible = true;
+      this.ship3.root.position.y = heightAt(SITES.starship3.x, SITES.starship3.z);
+      this.flame3.visible = false;
+      this.addCollider(SITES.starship3.x, SITES.starship3.z, 5.2);
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2 + 0.52;
+        this.addCollider(SITES.starship3.x + Math.cos(a) * 7.4, SITES.starship3.z + Math.sin(a) * 7.4, 1);
+      }
+      this.cargoBots.push({
+        model: makeCargoBot(0xd8488a, true),
+        homeX: SITES.starship3.x - 14,
+        homeZ: SITES.starship3.z + 8,
+        goalX: SITES.starship3.x - 20,
+        goalZ: SITES.starship3.z - 6,
+        wait: 0.5,
+      });
+      const added = this.cargoBots[this.cargoBots.length - 1];
+      this.place(added.model.root, added.homeX, added.homeZ);
+    }
   }
 
   pause() {
@@ -484,9 +959,13 @@ export class Game {
   }
   toggleQuality() {
     this.high = !this.high;
-    this.bloom.enabled = this.high;
+    const shadows = this.high && !this.isSoftwareGl;
+    this.bloom.enabled = shadows;
+    this.renderer.shadowMap.enabled = shadows;
+    this.sun.castShadow = shadows;
     this.terrain.setQuality(this.high);
-    this.sun.shadow.mapSize.setScalar(this.high ? 2048 : 1024);
+    const sz = this.isMobile ? 512 : this.high ? 1024 : 512;
+    this.sun.shadow.mapSize.setScalar(sz);
     this.sun.shadow.map?.dispose();
     this.sun.shadow.map = null;
     this.resize();
@@ -551,6 +1030,23 @@ export class Game {
     this.battery -= 1.5;
     this.pulseT = 0;
     this.audio.beep("scan");
+    // EMP-stun nearby Sentinel patrol drones!
+    let stunned = 0;
+    for (const s of this.sentinels) {
+      if (Math.hypot(s.x - this.pos.x, s.z - this.pos.z) < 62) {
+        s.stun = 7.5;
+        stunned++;
+        for (let k = 0; k < 14; k++) {
+          this._vPos.set(s.x, heightAt(s.x, s.z) + 8.5, s.z);
+          this._vVel.set((Math.random() - 0.5) * 9, (Math.random() - 0.5) * 7, (Math.random() - 0.5) * 9);
+          this.fire.emit(this._vPos, this._vVel, this.empCol, 0.7, 0.9, 0.65, 0.8, 3);
+        }
+      }
+    }
+    if (stunned > 0) {
+      this.say("Spark", `EMP pulse hit ${stunned} sentinel drone${stunned > 1 ? "s" : ""}! Safe to pass for 7 seconds.`);
+      return;
+    }
     const un = this.finds.filter((f) => !f.got);
     if (un.length) {
       const near = un.reduce((a, b) => (Math.hypot(a.x - this.pos.x, a.z - this.pos.z) < Math.hypot(b.x - this.pos.x, b.z - this.pos.z) ? a : b));
@@ -570,12 +1066,17 @@ export class Game {
     const t = (name: string, p: { x: number; z: number }) => ({ name, x: p.x, z: p.z });
     switch (this.stage) {
       case 0: return { title: "Crystal Hunt", desc: `Scan the crystal outcrops (${this.sampled.filter(Boolean).length}/3)`, targets: SITES.samples.map((p, i) => ({ p, i })).filter((o) => !this.sampled[o.i]).map((o) => t("Sample " + (o.i + 1), o.p)) };
-      case 1: return { title: "The Old Friend", desc: "An old rover's signal is fading in the west. Find it.", targets: [t("Weak signal", SITES.pip)] };
-      case 2: return { title: "Missing in the Canyon", desc: "Rescue Dr. Okafor in Valles Spark. Enter from either end.", targets: [t("Okafor", SITES.okafor)] };
-      case 3: return { title: "Bring Her Home", desc: "Carry Dr. Okafor back to Ares Base.", targets: [t("Ares Base", SITES.base)] };
-      case 4: return { title: "Ice for the Ride Home", desc: `Drill ice in Frost Crater for fuel (${this.ice}/3)`, targets: [t("Frost Crater", SITES.ice)] };
-      case 5: return { title: "Fuel the Starship", desc: "Deliver the ice to the foot of the Starship ramp.", targets: [t("Starship ramp", PAD)] };
-      case 6: return { title: "Launch Day", desc: "Start the launch sequence at the ramp.", targets: [t("Launch console", PAD)] };
+      case 1: return { title: "Relay Network", desc: `Power on the comms relays (${this.relays.filter((r) => r.online).length}/3)`, targets: this.relays.filter((r) => !r.online).map((r) => t(r.name, r)) };
+      case 2: return { title: "Fleet Arrival: Ares II", desc: "Incoming Starship descending to Ares Base!", targets: [t("Ares II pad", SITES.starship2)] };
+      case 3: return { title: "Rescue the Lost Bots", desc: `Reboot stranded field robots (${this.lostBots.filter((b) => b.rescued).length}/3)`, targets: this.lostBots.filter((b) => !b.rescued).map((b) => t(b.name, b)) };
+      case 4: return { title: "The Black Box", desc: "Scan the crashed probe (NE). Use F to EMP-stun sentinel drones!", targets: [t("Crashed probe", SITES.crash)] };
+      case 5: return { title: "The Old Friend", desc: "An old rover's signal is fading in the west. Find it.", targets: [t("Weak signal", SITES.pip)] };
+      case 6: return { title: "Fleet Arrival: Ares III", desc: "Ares III is descending east of Ares Base!", targets: [t("Ares III pad", SITES.starship3)] };
+      case 7: return { title: "Missing in the Canyon", desc: "Rescue Dr. Okafor in Valles Spark under the rock arches.", targets: [t("Okafor", SITES.okafor)] };
+      case 8: return { title: "Bring Her Home", desc: "Carry Dr. Okafor back to Ares Base.", targets: [t("Ares Base", SITES.base)] };
+      case 9: return { title: "Ice for the Ride Home", desc: `Drill ice in Frost Crater for fuel (${this.ice}/3)`, targets: [t("Frost Crater", SITES.ice)] };
+      case 10: return { title: "Fuel the Starship", desc: "Deliver the ice to the foot of the Starship ramp.", targets: [t("Starship ramp", PAD)] };
+      case 11: return { title: "Launch Day", desc: "Start the launch sequence at the ramp.", targets: [t("Launch console", PAD)] };
       default: return { title: "Free Roam", desc: `Discover the secrets of Mars (${this.finds.filter((f) => f.got).length}/${this.finds.length})`, targets: this.finds.filter((f) => !f.got).slice(0, 3).map((f) => t("Unknown", f)) };
     }
   }
@@ -593,31 +1094,82 @@ export class Game {
             this.say("Dr. Chen", ["Beautiful! These crystals formed in warm water.", "Organic carbon! Spark, this is history.", "Three for three. That's proof Mars was alive once."][n - 1]);
             if (n === 3) {
               this.stage = 1;
-              this.say("Cmdr. Reyes", "Hold on… we're picking up a very old signal from the west. Someone is still out there.");
+              this.say("Eng. Novak", "Our long-range relays went dark after the last dust storm. Bring all three back online — they'll double as charging stations.");
             }
           } };
       }
-    if (this.stage === 1 && near(SITES.pip.x, SITES.pip.z, 8))
+    if (this.stage === 1)
+      for (const rl of this.relays) {
+        if (!rl.online && near(rl.x, rl.z, 9.5))
+          return { x: rl.x, z: rl.z, r: 9.5, time: 2.5, label: `Activate ${rl.name}`, done: () => {
+            rl.online = true;
+            rl.model.lamp.emissive.setHex(0x28ffb8);
+            rl.model.ring.emissive.setHex(0x28ffb8);
+            this.battery = Math.min(this.capacity, this.battery + 20);
+            this.pulseT = 0;
+            this.audio.beep("scan");
+            const count = this.relays.filter((r) => r.online).length;
+            this.say("Eng. Novak", [
+              `${rl.name} is online! Dish locked — two more to go.`,
+              `${rl.name} online! Signal clarity is jumping across the valley.`,
+              "Full relay network online! Wait… Ares II is entering Mars atmosphere right now!",
+            ][count - 1]);
+            if (count === 3) {
+              this.stage = 2;
+              this.startCutscene("ship2");
+            }
+          } };
+      }
+    if (this.stage === 3)
+      for (const b of this.lostBots) {
+        if (!b.rescued && near(b.x, b.z, 7.5))
+          return { x: b.x, z: b.z, r: 7.5, time: 2.2, label: `Reboot ${b.name}`, done: () => {
+            b.rescued = true;
+            b.model.lamp.emissive.setHex(0x35ffcf);
+            b.model.eye.emissive.setHex(0x35ffcf);
+            b.model.root.rotation.set(0, b.model.root.rotation.y, 0);
+            this.battery = Math.min(this.capacity, this.battery + 22);
+            this.audio.beep("chirp");
+            const n = this.lostBots.filter((x) => x.rescued).length;
+            this.say(b.name, ["Beep-boop! Online! Thank you, Spark!", "Systems nominal! Heading back to colony grid!", "All three field bots linked — solar array efficiency boosted +25%!"][n - 1]);
+            if (n === 3) {
+              this.solarBonus = 1.25;
+              this.stage = 4;
+              this.say("Cmdr. Reyes", "We're reading an old orbital probe black box in Geyser Caldera (NE). Watch out for the rogue sentinel drones — press F to EMP-stun them!");
+            }
+          } };
+      }
+    if (this.stage === 4 && near(SITES.crash.x, SITES.crash.z, 9.5))
+      return { ...SITES.crash, r: 9.5, time: 3, label: "Scan crashed probe black box", done: () => {
+        this.stage = 5;
+        this.capacity = Math.max(this.capacity, 130);
+        this.battery = this.capacity;
+        this.audio.beep("scan");
+        this.say("Dr. Chen", "Got it! Backup power cell salvaged — battery expanded! Wait… buried in this log is a very old rover signal from the west.");
+        this.say("Cmdr. Reyes", "Someone is still out there near the dunes and the fallen parachute. Go find them, Spark.");
+      } };
+    if (this.stage === 5 && near(SITES.pip.x, SITES.pip.z, 8))
       return { ...SITES.pip, r: 8, time: 3, label: "Listen to the old rover", done: () => {
-        this.stage = 2;
+        this.stage = 6;
+        this.pendingShip3 = true;
         this.capacity = 160;
         this.battery = 160;
         this.playRhyme();
         this.radioQ.length = 0;
         this.say("Pip (old rover)", "…is someone there? I kept one cell charged. For whoever came. Take it.");
-        this.say("Cmdr. Reyes", "…Spark, we heard it too. Bring its memory with you. And hurry — Dr. Okafor's suit beacon just went off in the canyon.");
+        this.say("Cmdr. Reyes", "…Spark, we heard it too. Hold on — Ares III just ignited retro-thrusters in orbit!");
       } };
-    if (this.stage === 2 && near(SITES.okafor.x, SITES.okafor.z, 6))
+    if (this.stage === 7 && near(SITES.okafor.x, SITES.okafor.z, 6))
       return { ...SITES.okafor, r: 6, time: 2.5, label: "Help Dr. Okafor aboard", done: () => {
-        this.stage = 3;
+        this.stage = 8;
         this.scene.remove(this.okafor.root);
         this.rover.seat.add(this.okafor.root);
         this.okafor.root.position.set(0, -0.6, 0);
         this.say("Dr. Okafor", "You came. My oxygen is at nine percent… drive, little one. Drive!");
       } };
-    if (this.stage === 3 && near(0, 0, 30))
+    if (this.stage === 8 && near(0, 0, 30))
       return { x: 0, z: 0, r: 30, time: 1.5, label: "Drop off Dr. Okafor", done: () => {
-        this.stage = 4;
+        this.stage = 9;
         this.rover.seat.remove(this.okafor.root);
         this.okafor.legs.forEach((l) => (l.rotation.x = 0));
         this.okafor.arms.forEach((l) => (l.rotation.x = 0));
@@ -625,21 +1177,21 @@ export class Game {
         this.place(this.okafor.root, home.x, home.z);
         this.crew.push({ a: this.okafor, name: "Dr. Okafor", home, goal: home.clone(), wait: 3, t: 0 });
         this.say("Dr. Okafor", "I owe you my life. All of us do.");
-        this.say("Eng. Novak", "Last step: the Starship needs water ice for fuel. Frost Crater, far north-west. Drill three cores.");
+        this.say("Eng. Novak", "Final run: Ares Hope needs water ice for fuel. Frost Crater, far north-west among the crystal spires. Drill three cores.");
       } };
-    if (this.stage === 4 && this.ice < 3 && iceAmount(this.pos.x, this.pos.z) > 0.2)
+    if (this.stage === 9 && this.ice < 3 && iceAmount(this.pos.x, this.pos.z) > 0.2)
       return { x: this.pos.x, z: this.pos.z, r: 3, time: 4, label: "Drill ice core", drill: true, done: () => {
         this.ice++;
         this.say("Eng. Novak", `Ice core ${this.ice} of 3 secured. Clean as a glacier.`);
         if (this.ice === 3) {
-          this.stage = 5;
-          this.say("Cmdr. Reyes", "That's enough to get us home. Bring it to the ramp, Spark.");
+          this.stage = 10;
+          this.say("Cmdr. Reyes", "That's enough to get us home. Bring it to the Ares Hope ramp, Spark.");
         }
       } };
-    if ((this.stage === 5 || this.stage === 6) && near(PAD.x, PAD.z, 11)) {
-      if (this.stage === 5)
+    if ((this.stage === 10 || this.stage === 11) && near(PAD.x, PAD.z, 11)) {
+      if (this.stage === 10)
         return { ...PAD, r: 11, time: 2, label: "Unload ice into Starship", done: () => {
-          this.stage = 6;
+          this.stage = 11;
           this.say("Eng. Novak", "Tanks filling… Methane and oxygen green. She's ready.");
           this.say("Cmdr. Reyes", "Spark… there's no room for you in the mass budget. I'm so sorry. Hold E when you're ready to send us home.");
         } };
@@ -697,7 +1249,7 @@ export class Game {
       else thr = 0;
     }
     const health = this.integrity < 30 ? 0.65 : 1;
-    const max = (boost ? 21 : 12.5) * health;
+    const max = (boost ? 21 * this.boostBonus : 12.5) * health;
     let fx = Math.sin(this.heading), fz = Math.cos(this.heading);
     const slope = (heightAt(this.pos.x + fx * 1.6, this.pos.z + fz * 1.6) - heightAt(this.pos.x - fx * 1.6, this.pos.z - fz * 1.6)) / 3.2;
     if (this.grounded) {
@@ -748,15 +1300,24 @@ export class Game {
     const ground = hs.reduce((a, b) => a + b, 0) / 6;
     const free = this.pos.y + (this.vy - G * dt) * dt;
     if (free <= ground + 0.12) {
-      if (!this.grounded && this.vy < -4) {
-        this.audio.beep("bump");
-        if (this.vy < -6.5) this.integrity -= (-this.vy - 6) * 4;
-        for (let i = 0; i < 40; i++) this.puff(this.pos, 5, 3);
+      if (!this.grounded) {
+        if (this.airTime > 1.2) {
+          this.audio.beep("chirp");
+          if (this.airTime > 1.85) this.say("Spark", `Whoa! ${this.airTime.toFixed(1)} seconds of low-gravity airtime!`);
+        }
+        if (this.vy < -4) {
+          this.audio.beep("bump");
+          if (this.vy < -6.5) this.integrity -= (-this.vy - 6) * 4;
+          const count = this.isMobile ? 16 : 40;
+          for (let i = 0; i < count; i++) this.puff(this.pos, 5, 3);
+        }
       }
+      this.airTime = 0;
       this.vy = clamp((ground - this.pos.y) / Math.max(dt, 0.001), -12, 7);
       this.pos.y = ground;
       this.grounded = true;
     } else {
+      this.airTime += dt;
       this.vy -= G * dt;
       this.pos.y = free;
       this.grounded = false;
@@ -779,14 +1340,15 @@ export class Game {
     updateSuspension(rv);
 
     // dust + tracks
-    const right = new THREE.Vector3(-cs, 0, sn);
+    this._right.set(-cs, 0, sn);
     if (this.grounded && Math.abs(this.speed) > 0.3) {
+      const dustRate = this.isMobile ? 1.1 : 2.6;
       for (let side = 0; side < 2; side++) {
         const x = side ? 1.22 : -1.22;
         const z = this.speed >= 0 ? -1.3 : 1.4;
-        const p = new THREE.Vector3(this.pos.x + x * cs + z * sn, hs[side * 3], this.pos.z - x * sn + z * cs);
-        this.tracks.add(side, p, right);
-        if (Math.random() < Math.abs(this.speed) * dt * 2.6) this.puff(p, this.speed * 0.3, 1);
+        this._wheelPos.set(this.pos.x + x * cs + z * sn, hs[side * 3], this.pos.z - x * sn + z * cs);
+        this.tracks.add(side, this._wheelPos, this._right);
+        if (Math.random() < Math.abs(this.speed) * dt * dustRate) this.puff(this._wheelPos, this.speed * 0.3, 1);
       }
     } else if (!this.grounded) this.tracks.lift();
     return { thr, boost };
@@ -805,14 +1367,16 @@ export class Game {
     const day = smooth(0, 0.6, this.sky.elev);
     const night = this.sky.elev < 0.02;
     const nearBase = Math.hypot(this.pos.x, this.pos.z) < 55;
-    const nearPod = SITES.pods.some((p) => Math.hypot(this.pos.x - p.x, this.pos.z - p.z) < 10);
+    const nearPod =
+      SITES.pods.some((p) => Math.hypot(this.pos.x - p.x, this.pos.z - p.z) < 10) ||
+      this.relays.some((r) => r.online && Math.hypot(this.pos.x - r.x, this.pos.z - r.z) < 13);
     this.dirt = clamp(this.dirt + dt * scale * (0.0009 + this.storm * 0.012 + Math.abs(this.speed) * 0.00006), 0, 1);
     for (const d of this.devils.list)
       if (Math.hypot(d.x - this.pos.x, d.z - this.pos.z) < 8 && this.dirt > 0.02) {
         this.dirt = Math.max(0, this.dirt - dt * 0.8);
         if (this.dirt < 0.03) this.say("Spark", "Panels blown clean. Thank you, little whirlwind.");
       }
-    const solar = 0.42 * day * (1 - this.dirt * 0.8) * (1 - this.storm * 0.85);
+    const solar = 0.42 * this.solarBonus * day * (1 - this.dirt * 0.8) * (1 - this.storm * 0.85);
     const station = nearBase || nearPod ? 7 : 0;
     let drain = 0.035 + Math.abs(thr) * 0.2 + (boost ? 0.55 : 0) + (this.lights ? 0.05 : 0) + (night ? 0.07 : 0);
     if (this.hibernating) drain = 0.004;
@@ -898,7 +1462,7 @@ export class Game {
     if (this.launchT > 27 && this.phase === "launch") {
       this.phase = "ending";
       this.departed = true;
-      this.stage = 7;
+      this.stage = 12;
       this.ship.hull.visible = false;
       this.ship.legs.children[this.ship.legs.children.length - 1].visible = false; // ramp leaves with the ship
       this.flame.visible = false;
@@ -919,9 +1483,27 @@ export class Game {
     this.rover.mast.visible = true;
     if (this.phase === "menu") {
       const a = this.elapsed * 0.05 + 0.4;
-      want.set(Math.sin(a) * 17 + this.pos.x, this.pos.y + 4 + Math.sin(a * 0.7), Math.cos(a) * 17 + this.pos.z);
-      look.set(this.pos.x + 4, this.pos.y + 4.5, this.pos.z - 8);
+      want.set(Math.sin(a) * 19 + this.pos.x, this.pos.y + 4.8 + Math.sin(a * 0.7), Math.cos(a) * 19 + this.pos.z);
+      look.set(this.pos.x + 6, this.pos.y + 6.5, this.pos.z - 12);
       snap = 1;
+    } else if (this.phase === "cutscene") {
+      if (this.cutKind === "intro") {
+        const p = clamp(this.cutT / 7.5, 0, 1);
+        const s = smooth(0, 1, p);
+        want.set(lerp(-55, this.pos.x + 11, s), this.pos.y + lerp(28, 5.5, s), lerp(-72, this.pos.z + 14, s));
+        look.set(lerp(SITES.starship.x, this.pos.x, s), this.pos.y + lerp(22, 2.5, s), lerp(SITES.starship.z, this.pos.z, s));
+        fov = lerp(52, 58, s);
+      } else if (this.cutKind === "ship2" || this.cutKind === "ship3") {
+        const is2 = this.cutKind === "ship2";
+        const pad = is2 ? SITES.starship2 : SITES.starship3;
+        const ship = is2 ? this.ship2 : this.ship3;
+        const sy = ship.root.position.y + 18;
+        const ang = (is2 ? 0.6 : -0.75) + this.cutT * 0.07;
+        const shake = this.cutT > 4.2 && this.cutT < 8.5 ? 0.55 * (1 - Math.abs(this.cutT - 7.5) / 3) : 0;
+        want.set(pad.x + Math.sin(ang) * 78 + (Math.random() - 0.5) * shake, heightAt(pad.x, pad.z) + 16 + (Math.random() - 0.5) * shake, pad.z + Math.cos(ang) * 78);
+        look.set(pad.x, sy, pad.z);
+        fov = 56;
+      }
     } else if (this.phase === "launch") {
       const y = this.ship.hull.position.y + this.ship.root.position.y;
       want.set(SITES.starship.x - 38, this.ship.root.position.y + 5, SITES.starship.z + 85);
@@ -964,27 +1546,143 @@ export class Game {
   private regionName() {
     const { x, z } = this.pos;
     if (Math.hypot(x, z) < 130) return "Ares Base";
+    if (Math.hypot(x - SITES.crash.x, z - SITES.crash.z) < 110) return "Crash Basin";
+    if (calderaAmount(x, z) > 0.25) return "Geyser Caldera";
     if (canyonDist(x, z) < 90) return "Valles Spark";
     if (Math.hypot(x - SITES.ice.x, z - SITES.ice.z) < 240) return "Frost Crater";
+    if (Math.hypot(x - SITES.chute.x, z - SITES.chute.z) < 110) return "Chute Dunes";
     if (Math.hypot(x - SITES.pip.x, z - SITES.pip.z) < 130) return "Old Friend's Rest";
+    if (this.relays.some((r) => Math.hypot(x - r.x, z - r.z) < 95)) return "Relay Ridge";
+    if (ARCHES.some((a) => Math.hypot(x - a.x, z - a.z) < 75)) return "Echo Arch";
     if (Math.hypot(x + 900, z - 100) < 450) return "Sea of Glass Dunes";
     if (Math.max(Math.abs(x), Math.abs(z)) > 1600) return "The Rim Mountains";
     if (z < -500 && x > -700 && x < 100) return "Sentinel Mesas";
     return x > 0 ? (z > 0 ? "Elysium Flats" : "Cimmeria Craterlands") : z > 0 ? "Arcadia Plain" : "Tharsis Highlands";
   }
 
+  private afterDraw(cb: () => void) {
+    const gl = this.renderer.getContext() as WebGL2RenderingContext;
+    const sync = gl.fenceSync?.(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+    gl.flush();
+    const poll = () => {
+      if (this.disposed) return;
+      const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+      if (state === gl.UNSIGNALED) {
+        this.frameTimer = window.setTimeout(poll, 5);
+      } else {
+        if (sync) gl.deleteSync(sync);
+        this.frameTimer = window.setTimeout(cb, 80);
+      }
+    };
+    this.frameTimer = window.setTimeout(poll, 5);
+  }
+
   private loop = () => {
     if (this.disposed) return;
-    this.raf = requestAnimationFrame(this.loop);
     const now = performance.now();
     const dt = Math.min(0.05, (now - this.last) / 1000);
     this.last = now;
     if (this.phase !== "paused") this.step(dt);
-    this.composer.render();
+    if (this.usePost()) {
+      this.composer.render();
+    } else {
+      const activeScene = this.phase === "interior" && this.activeShip ? this.interiors.get(this.activeShip)!.scene : this.scene;
+      this.renderer.render(activeScene, this.camera);
+    }
+    if (this.isSoftwareGl) this.afterDraw(this.loop);
+    else this.raf = requestAnimationFrame(this.loop);
   };
+
+  private updateInterior(dt: number) {
+    if (!this.activeShip) return;
+    const cabin = this.interiors.get(this.activeShip)!;
+    const k = (c: string) => this.keys.has(c);
+    const fwd = (k("KeyW") || k("ArrowUp") ? 1 : 0) - (k("KeyS") || k("ArrowDown") ? 1 : 0) + this.touch.y;
+    const side = (k("KeyD") || k("ArrowRight") ? 1 : 0) - (k("KeyA") || k("ArrowLeft") ? 1 : 0) + this.touch.x;
+    const sinY = Math.sin(this.inYaw);
+    const cosY = Math.cos(this.inYaw);
+    const speed = 4.2;
+    let mx = -sinY * fwd + cosY * side;
+    let mz = -cosY * fwd - sinY * side;
+    const ml = Math.hypot(mx, mz);
+    if (ml > 1) {
+      mx /= ml;
+      mz /= ml;
+    }
+    this.inPos.x += mx * speed * dt;
+    this.inPos.z += mz * speed * dt;
+
+    // keep player inside circular cabin hull
+    const r = Math.hypot(this.inPos.x, this.inPos.z);
+    if (r > 4.05) {
+      this.inPos.x = (this.inPos.x / r) * 4.05;
+      this.inPos.z = (this.inPos.z / r) * 4.05;
+    }
+    // keep clear of central holo-table pedestal (0, 0.15)
+    const hx = this.inPos.x;
+    const hz = this.inPos.z - 0.15;
+    const hd = Math.hypot(hx, hz);
+    if (hd < 1.32 && hd > 0.001) {
+      this.inPos.x = (hx / hd) * 1.32;
+      this.inPos.z = 0.15 + (hz / hd) * 1.32;
+    }
+
+    // subtle wheel-roll head bob
+    const bob = ml > 0.08 ? Math.sin(this.elapsed * 9) * 0.035 : 0;
+    this.camera.position.set(this.inPos.x, 1.65 + bob, this.inPos.z);
+    const cp = Math.cos(this.inPitch);
+    const lx = this.inPos.x - Math.sin(this.inYaw) * cp;
+    const ly = 1.65 + bob + Math.sin(this.inPitch);
+    const lz = this.inPos.z - Math.cos(this.inYaw) * cp;
+    this.camera.lookAt(lx, ly, lz);
+
+    // animate holographic globe & cabin lighting
+    cabin.globe.rotation.y += dt * 0.55;
+    cabin.globe.position.y = 1.62 + Math.sin(this.elapsed * 1.8) * 0.05;
+    cabin.ringGlow.emissiveIntensity = 1.9 + Math.sin(this.elapsed * 2.2) * 0.35;
+    cabin.chargeSpot.emissiveIntensity = 2.0 + Math.sin(this.elapsed * 3.0) * 0.55;
+
+    // find nearest interactive station inside cabin
+    let best: InteriorStation | null = null;
+    let bestD = Infinity;
+    for (const st of cabin.stations) {
+      const d = Math.hypot(this.inPos.x - st.x, this.inPos.z - st.z);
+      if (d < st.r && d < bestD) {
+        best = st;
+        bestD = d;
+      }
+    }
+    this.inStation = best;
+  }
 
   private step(dt: number) {
     this.elapsed += dt;
+    this.inFade = Math.max(0, this.inFade - dt * 2.4);
+
+    // radio queue ticks in all phases
+    if (this.phase === "interior") {
+      this.radioT -= dt;
+      if (this.radioT <= 0) {
+        const n = this.radioQ.shift();
+        if (n) {
+          this.radio = { ...n, id: ++this.radioId };
+          this.radioT = 2.5 + n.text.length * 0.062;
+          this.audio.beep(n.from === "Spark" ? "chirp" : "radio");
+        } else this.radio = null;
+      }
+      this.updateInterior(dt);
+      this.grade.uniforms.uTime.value = this.elapsed;
+      this.grade.uniforms.uStorm.value = 0;
+      this.grade.uniforms.uHurt.value = 0;
+      this.grade.uniforms.uMast.value = 0;
+      this.hudT -= dt;
+      if (this.hudT <= 0) {
+        this.hudT = this.isMobile ? 0.22 : 0.15;
+        this.emit();
+      }
+      return;
+    }
+
     const playing = this.phase === "playing";
     const scale = this.hibernating && playing ? 25 : 1;
     if (playing) {
@@ -1067,16 +1765,17 @@ export class Game {
     const night = 1 - smooth(-0.2, 0.1, elev);
     const sd = this.sky.sunDir;
     const useMoon = elev < -0.03;
-    const lightDir = useMoon ? new THREE.Vector3(-0.3, 0.8, 0.4) : new THREE.Vector3(sd.x, Math.max(sd.y, 0.09), sd.z);
+    if (useMoon) this._lightDir.set(-0.3, 0.8, 0.4);
+    else this._lightDir.set(sd.x, Math.max(sd.y, 0.09), sd.z);
     const focus = this.phase === "launch" ? this.ship.root.position : p;
-    this.sun.position.copy(focus).addScaledVector(lightDir.normalize(), 160);
+    this.sun.position.copy(focus).addScaledVector(this._lightDir.normalize(), 160);
     this.sun.target.position.copy(focus);
-    this.sun.color.set(0xffa868).lerp(new THREE.Color(0xffe9d2), smooth(0.05, 0.45, elev));
+    this.sun.color.set(0xffa868).lerp(this._sunDay, smooth(0.05, 0.45, elev));
     if (useMoon) this.sun.color.set(0x8090c8);
     this.sun.intensity = useMoon ? 0.35 : 3.3 * sunUp * (1 - this.storm * 0.7);
-    this.hemi.intensity = lerp(1.0, 0.28, night);
-    this.hemi.color.copy(this.sky.fogColor).lerp(new THREE.Color(0x56628c), night);
-    this.scene.environmentIntensity = lerp(0.55, 0.08, night);
+    this.hemi.intensity = lerp(1.05, 0.34, night);
+    this.hemi.color.copy(this.sky.fogColor).lerp(this._nightSky, night);
+    this.scene.environmentIntensity = lerp(0.95, 0.34, night);
     this.dust.light.value.setScalar(lerp(1, 0.18, night));
 
     const lampOn = this.lights;
@@ -1091,25 +1790,28 @@ export class Game {
     }
 
     if (this.phase !== "launch") this.updateCrew(dt);
+    this.nearShipId = playing ? this.findNearShip() : null;
     this.updateCamera(dt);
     this.terrain.update(p.x, p.z);
     this.rocks.update(p.x, p.z);
     this.devils.update(dt, this.dust, p.x, p.z, this.elapsed);
+    this.updateLandmarks(dt, playing);
     this.dust.update(dt);
     this.fire.update(dt);
 
-    // storm grains stream around camera
+    // storm grains stream around camera (skip heavy work when calm)
     const sm = this.stormP.material as THREE.PointsMaterial;
-    sm.opacity = 0.12 + this.storm * 0.65;
-    const arr = this.stormP.geometry.attributes.position.array as Float32Array;
-    const wind = 1.5 + this.storm * 28;
-    for (let i = 0; i < arr.length; i += 3) {
-      arr[i] += wind * dt * (0.6 + (i % 7) * 0.1);
-      arr[i + 1] += Math.sin(this.elapsed + i) * dt * 0.4;
-      if (arr[i] > 30) arr[i] -= 60;
-    }
-    this.stormP.geometry.attributes.position.needsUpdate = true;
+    sm.opacity = this.storm > 0.03 ? 0.12 + this.storm * 0.65 : 0.08;
     this.stormP.position.copy(this.camera.position);
+    if (this.storm > 0.03 || this.high) {
+      const arr = this.stormP.geometry.attributes.position.array as Float32Array;
+      const wind = 1.5 + this.storm * 28;
+      for (let i = 0; i < arr.length; i += 3) {
+        arr[i] += wind * dt * (0.6 + (i % 7) * 0.1);
+        if (arr[i] > 30) arr[i] -= 60;
+      }
+      this.stormP.geometry.attributes.position.needsUpdate = true;
+    }
 
     // goal beacons
     const obj = this.objective();
@@ -1149,7 +1851,7 @@ export class Game {
 
     this.hudT -= dt;
     if (this.hudT <= 0) {
-      this.hudT = 0.08;
+      this.hudT = this.isMobile ? 0.22 : 0.15;
       this.emit();
     }
   }
@@ -1183,13 +1885,25 @@ export class Game {
       storm: this.storm, charge: this.charge,
       heading: (Math.PI - this.heading - this.orbit.yaw + Math.PI * 20) % (Math.PI * 2),
       odo: this.odo, alt: p.y,
-      stage: this.stage, title: obj.title, desc: obj.desc, dist: g ? g.dist : null,
+      stage: this.stage, level: Math.min(12, this.stage + 1), maxLevel: 12, title: obj.title, desc: obj.desc, dist: g ? g.dist : null,
       markers, prompt: this.prompt, hold: this.holdT, radio: this.radio, lyric: this.lyric,
       region: this.regionT > 0 ? this.region : "", lights: this.lights, cam: CAMS[this.camMode],
-      hibernating: this.hibernating, countdown: this.countdown, way,
+      hibernating: this.hibernating, countdown: this.countdown, cutscene: this.cutInfo, way,
       muted: this.audio.muted, high: this.high, deathReason: this.deathReason,
       finds: this.finds.filter((f) => f.got).length, totalFinds: this.finds.length,
       crew: this.departed ? "In orbit" : `${this.crew.length} on surface`,
+      shipsLanded: 1 + (this.ship2Landed ? 1 : 0) + (this.ship3Landed ? 1 : 0),
+      botsRescued: this.lostBots.filter((b) => b.rescued).length,
+      nearShip: this.nearShipId ? this.shipDisplayName(this.nearShipId) : null,
+      interior:
+        this.phase === "interior" && this.activeShip && this.interiors.has(this.activeShip)
+          ? {
+              ship: this.interiors.get(this.activeShip)!.shipName,
+              role: this.interiors.get(this.activeShip)!.role,
+              station: this.inStation ? this.inStation.label : "",
+              fade: this.inFade,
+            }
+          : null,
     });
   }
 
@@ -1207,13 +1921,234 @@ export class Game {
         const shade = clamp(1 + (h - heightAt(x + step, z + step)) * 0.045, 0.45, 1.6);
         const t = clamp((h + 40) / 160, 0, 1);
         const ice = iceAmount(x, z);
+        const cal = calderaAmount(x, z);
         const k = (j * N + i) * 4;
-        img.data[k] = lerp((110 + 110 * t) * shade, 225, ice);
-        img.data[k + 1] = lerp((52 + 80 * t) * shade, 238, ice);
-        img.data[k + 2] = lerp((32 + 55 * t) * shade, 250, ice);
+        img.data[k] = lerp(lerp((110 + 110 * t) * shade, 72 * shade, cal * 0.55), 225, ice);
+        img.data[k + 1] = lerp(lerp((52 + 80 * t) * shade, 50 * shade, cal * 0.55), 238, ice);
+        img.data[k + 2] = lerp(lerp((32 + 55 * t) * shade, 48 * shade, cal * 0.55), 250, ice);
         img.data[k + 3] = 255;
       }
     c.putImageData(img, 0, 0);
+  }
+
+  private updateLandmarks(dt: number, playing: boolean) {
+    const px = this.pos.x;
+    const pz = this.pos.z;
+
+    // animate relay towers
+    for (let i = 0; i < this.relays.length; i++) {
+      const r = this.relays[i];
+      if (r.online) {
+        r.model.dish.rotation.y += dt * 0.55;
+        r.model.lamp.emissiveIntensity = 3.2 + Math.sin(this.elapsed * 4 + i) * 0.8;
+        r.model.ring.emissiveIntensity = 2.0 + Math.sin(this.elapsed * 2 + i) * 0.4;
+      } else {
+        r.model.lamp.emissiveIntensity = Math.sin(this.elapsed * 3.5 + i * 2) > 0.45 ? 4.5 : 0.4;
+      }
+    }
+
+    // active CO2 geyser vent eruptions
+    this.ventTimer -= dt;
+    this.ventHissT -= dt;
+    const emitVents = this.ventTimer <= 0;
+    if (emitVents) this.ventTimer = 0.06;
+
+    for (const v of VENTS) {
+      const d = Math.hypot(v.x - px, v.z - pz);
+      if (d > 420) continue;
+      const phase = ((this.elapsed + v.offset) % v.period) / v.period;
+      const erupting = phase > 0.58 && phase < 0.88;
+      const warning = phase > 0.44 && phase <= 0.58;
+      const y = heightAt(v.x, v.z) + 1.5;
+
+      if (emitVents && (erupting || warning)) {
+        const count = erupting ? 3 : 1;
+        for (let k = 0; k < count; k++) {
+          this._vPos.set(v.x + (Math.random() - 0.5) * 1.1, y, v.z + (Math.random() - 0.5) * 1.1);
+          this._vVel.set(
+            (Math.random() - 0.5) * (erupting ? 3.5 : 1.0),
+            erupting ? (14 + Math.random() * 14) * v.power : 3 + Math.random() * 2,
+            (Math.random() - 0.5) * (erupting ? 3.5 : 1.0),
+          );
+          this.dust.emit(this._vPos, this._vVel, this.steamCol, erupting ? 1.8 : 0.7, erupting ? 0.52 : 0.25, erupting ? 1.7 : 0.7, erupting ? 3.6 : 1.4, -2);
+        }
+      }
+
+      if (playing && erupting && d < 7.5) {
+        this.vy = Math.max(this.vy, 3.2 * v.power);
+        this.grounded = false;
+        const nx = d > 0.1 ? (px - v.x) / d : 1;
+        const nz = d > 0.1 ? (pz - v.z) / d : 0;
+        this.pos.x += nx * dt * 6;
+        this.pos.z += nz * dt * 6;
+        this.integrity = Math.max(1, this.integrity - dt * 2.5);
+        if (this.ventHissT <= 0) {
+          this.ventHissT = 0.7;
+          this.audio.tone(180 + Math.random() * 90, 0.28, 0.12, "sawtooth");
+        }
+      }
+    }
+
+    // crashed probe rising smoke & occasional sparks
+    this.crashSmokeT -= dt;
+    if (this.crashSmokeT <= 0 && Math.hypot(SITES.crash.x - px, SITES.crash.z - pz) < 360) {
+      this.crashSmokeT = 0.14;
+      const cy = heightAt(SITES.crash.x, SITES.crash.z) + 1.4;
+      this._vPos.set(SITES.crash.x + (Math.random() - 0.5) * 1.4, cy, SITES.crash.z + (Math.random() - 0.5) * 1.4);
+      this._vVel.set(0.8 + Math.random() * 1.2, 2.5 + Math.random() * 2, (Math.random() - 0.5) * 1.2);
+      this.dust.emit(this._vPos, this._vVel, this.smokeCol, 1.4, 0.35, 3.2, 2.4, -0.4);
+      if (Math.random() < 0.25) {
+        this._vVel.set((Math.random() - 0.5) * 4, 3 + Math.random() * 3, (Math.random() - 0.5) * 4);
+        this.fire.emit(this._vPos, this._vVel, this.sparkCol, 0.5, 0.9, 0.55, 0.2, 4);
+      }
+    }
+
+    // cutscenes (intro sweep + Ares II / Ares III retro-burn touchdowns!)
+    if (this.phase === "cutscene") {
+      this.cutT += dt;
+      if (this.cutKind === "intro" && this.cutT > 7.5) this.skipCutscene();
+      if (this.cutKind === "ship2" || this.cutKind === "ship3") {
+        const is2 = this.cutKind === "ship2";
+        const pad = is2 ? SITES.starship2 : SITES.starship3;
+        const ship = is2 ? this.ship2 : this.ship3;
+        const flame = is2 ? this.flame2 : this.flame3;
+        const groundY = heightAt(pad.x, pad.z);
+        const startAlt = is2 ? 340 : 360;
+        const dur = 8.2;
+        const f = clamp(this.cutT / dur, 0, 1);
+        const alt = startAlt * Math.pow(1 - f, 2.35);
+        ship.root.position.set(pad.x, groundY + alt, pad.z);
+        flame.visible = alt > 0.6;
+        flame.scale.set(1, 0.85 + Math.random() * 0.35, 1);
+        const hot = new THREE.Color(3.2, 1.5, 0.45);
+        const dCol = new THREE.Color(0xd8b8a0);
+        for (let k = 0; k < 4; k++) {
+          this._vPos.set(pad.x + (Math.random() - 0.5) * 2.5, groundY + alt + 3, pad.z + (Math.random() - 0.5) * 2.5);
+          this._vVel.set((Math.random() - 0.5) * 8, -28 - Math.random() * 20, (Math.random() - 0.5) * 8);
+          this.fire.emit(this._vPos, this._vVel, hot, 2.8, 0.65, 0.65, 5);
+          if (alt < 75) {
+            const a = Math.random() * 6.28;
+            const v = 10 + Math.random() * 22;
+            this._vPos.set(pad.x + Math.cos(a) * 4, groundY + 1, pad.z + Math.sin(a) * 4);
+            this._vVel.set(Math.cos(a) * v, 1.5 + Math.random() * 3, Math.sin(a) * v);
+            this.dust.emit(this._vPos, this._vVel, dCol, 5.2, 0.55, 4.2, 6, -0.2);
+          }
+        }
+        if (this.cutT > dur + 1.8) this.skipCutscene();
+      }
+    }
+
+    // auto-trigger Ares III arrival cutscene once Pip's rhyme finishes
+    if (this.pendingShip3 && playing && !this.audio.isSinging() && this.stage === 6) {
+      this.pendingShip3 = false;
+      this.startCutscene("ship3");
+    }
+
+    // companion scout drone Luma orbits overhead
+    this.drone.rotorA.rotation.y += dt * 38;
+    this.drone.rotorB.rotation.y -= dt * 38;
+    const dAng = this.elapsed * 0.7;
+    const dx = px + Math.cos(dAng) * 5.2 + Math.sin(this.heading) * 2.8;
+    const dz = pz + Math.sin(dAng) * 5.2 + Math.cos(this.heading) * 2.8;
+    const dy = Math.max(this.pos.y + 5.6, heightAt(dx, dz) + 4.8) + Math.sin(this.elapsed * 2.1) * 0.45;
+    this.drone.root.position.lerp(this._vPos.set(dx, dy, dz), 1 - Math.exp(-dt * 3.5));
+    this.drone.root.rotation.y = Math.atan2(px - dx, pz - dz);
+    this.drone.root.rotation.z = Math.sin(this.elapsed * 1.6) * 0.08;
+    this.drone.eye.emissiveIntensity = 2.4 + Math.sin(this.elapsed * 5) * 0.8;
+
+    // autonomous cargo bots rolling around Ares Base
+    for (const cb of this.cargoBots) {
+      const o = cb.model.root;
+      if (Math.hypot(o.position.x - px, o.position.z - pz) > 220) continue;
+      if (cb.wait > 0) cb.wait -= dt;
+      else {
+        const ddx = cb.goalX - o.position.x;
+        const ddz = cb.goalZ - o.position.z;
+        const dd = Math.hypot(ddx, ddz);
+        if (dd < 0.8) {
+          cb.wait = 1.5 + Math.random() * 3.5;
+          cb.goalX = cb.homeX + (Math.random() - 0.5) * 24;
+          cb.goalZ = cb.homeZ + (Math.random() - 0.5) * 24;
+        } else {
+          o.position.x += (ddx / dd) * dt * 2.4;
+          o.position.z += (ddz / dd) * dt * 2.4;
+          o.rotation.y = Math.atan2(ddx, ddz);
+          cb.model.wheels.forEach((w) => (w.rotation.x += dt * 7.5));
+        }
+      }
+      cb.model.arms.rotation.x = Math.sin(this.elapsed * 2.2) * 0.14;
+      o.position.y = heightAt(o.position.x, o.position.z);
+      if (playing) {
+        const sdx = px - o.position.x;
+        const sdz = pz - o.position.z;
+        const sd = Math.hypot(sdx, sdz);
+        const minD = 2.6;
+        if (sd < minD && sd > 0.001) {
+          const push = (minD - sd) * 0.5;
+          o.position.x -= (sdx / sd) * push;
+          o.position.z -= (sdz / sd) * push;
+          this.pos.x += (sdx / sd) * push;
+          this.pos.z += (sdz / sd) * push;
+        }
+      }
+    }
+
+    // blink stranded field bots
+    this.lostBots.forEach((b, i) => {
+      if (b.rescued) {
+        b.model.lamp.emissiveIntensity = 2.6 + Math.sin(this.elapsed * 3 + i) * 0.6;
+        b.model.arms.rotation.x = -0.25 + Math.sin(this.elapsed * 3 + i) * 0.25;
+      } else {
+        b.model.lamp.emissiveIntensity = Math.sin(this.elapsed * 5 + i) > 0.35 ? 4.5 : 0.2;
+      }
+    });
+
+    // patrol sentinel drones & EMP stun logic
+    this.sentinelZapT -= dt;
+    for (const st of this.sentinels) {
+      if (st.stun > 0) {
+        st.stun -= dt;
+        st.model.eye.emissive.setHex(0x2898ff);
+        st.model.cone.color.setHex(0x2898ff);
+        st.model.cone.opacity = 0.08;
+        st.model.root.rotation.z = Math.sin(this.elapsed * 18) * 0.14;
+        st.model.root.position.y = heightAt(st.x, st.z) + 5.8 + Math.sin(this.elapsed * 4) * 0.4;
+        continue;
+      }
+      st.phase += st.speed * dt;
+      st.x = st.cx + Math.cos(st.phase) * st.r;
+      st.z = st.cz + Math.sin(st.phase) * st.r;
+      const sy = heightAt(st.x, st.z) + 9.2 + Math.sin(this.elapsed * 2 + st.cx) * 0.6;
+      st.model.root.position.set(st.x, sy, st.z);
+      st.model.root.rotation.set(0, -st.phase + (st.speed > 0 ? Math.PI : 0), 0);
+      st.model.ring.rotation.y += dt * 3;
+      st.model.eye.emissive.setHex(0xff2b2b);
+      st.model.cone.color.setHex(0xff2a2a);
+      st.model.cone.opacity = 0.16;
+
+      if (playing && Math.hypot(px - st.x, pz - st.z) < 8.5) {
+        this.integrity = Math.max(1, this.integrity - dt * 9);
+        if (this.sentinelZapT <= 0) {
+          this.sentinelZapT = 0.65;
+          this.audio.beep("alert");
+          this.say("Spark", "Sentinel scan hit! Press F to fire an EMP pulse and disable it!");
+        }
+      }
+    }
+
+    // periodic distant Starship orbital flyby streak across the Martian sky
+    this.flybyT -= dt;
+    if (this.flybyT <= 0) {
+      this.flybyT = 36 + Math.random() * 24;
+      this.flyby.visible = true;
+      this.flyby.position.set(px + (Math.random() - 0.5) * 1400 - 1100, 620 + Math.random() * 260, pz - 1200 + Math.random() * 800);
+      this.flyby.rotation.set(0.18, 0.25, -1.28);
+    }
+    if (this.flyby.visible) {
+      this.flyby.position.x += dt * 320;
+      this.flyby.position.y -= dt * 38;
+      if (this.flyby.position.x > px + 1800) this.flyby.visible = false;
+    }
   }
 
   drawMap(ctx: CanvasRenderingContext2D, size: number, span: number) {
@@ -1247,12 +2182,21 @@ export class Game {
       }
     };
     SITES.pods.forEach((p) => dot(p.x, p.z, "#35c9ff", 4, "Supply pod"));
+    this.relays.forEach((rl) => dot(rl.x, rl.z, rl.online ? "#28ffb8" : "#ff8a3d", 4.5, rl.name));
+    this.lostBots.forEach((b) => dot(b.x, b.z, b.rescued ? "#35ffcf" : "#ffd23d", 4, b.name));
+    this.sentinels.forEach((s) => dot(s.x, s.z, s.stun > 0 ? "#3ba8ff" : "#ff3b3b", 3.5));
+    VENTS.forEach((v) => dot(v.x, v.z, "#9bd9f2", 2.5));
+    dot(SITES.crash.x, SITES.crash.z, "#ff7828", 4.5, "Crash site");
+    if (this.ship2Landed) dot(SITES.starship2.x, SITES.starship2.z, "#d8f0ff", 4.5, "Ares II");
+    if (this.ship3Landed) dot(SITES.starship3.x, SITES.starship3.z, "#d8f0ff", 4.5, "Ares III");
     this.finds.filter((f) => f.got).forEach((f) => dot(f.x, f.z, "#aaa", 3));
     dot(0, 0, "#fff", 6, "Ares Base");
     if (full) {
       dot(600, 870, "#0000", 1, "Valles Spark");
       dot(SITES.ice.x, SITES.ice.z, "#0000", 1, "Frost Crater");
       dot(-900, 330, "#0000", 1, "Glass Dunes");
+      dot(SITES.crash.x, SITES.crash.z - 150, "#0000", 1, "Geyser Caldera");
+      dot(SITES.chute.x, SITES.chute.z, "#0000", 1, "Parachute");
     }
     this.objective().targets.forEach((t) => dot(t.x, t.z, "#3dffc0", 5.5, t.name));
     ctx.save();
